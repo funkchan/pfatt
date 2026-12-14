@@ -223,6 +223,8 @@ If you don't see traffic being bridged between `ngeth0` and `$ONT_IF`, then netg
 
 The netgraph system provides a uniform and modular system for the implementation of kernel objects which perform various networking functions. If you're unfamiliar with netgraph, this [tutorial](http://www.netbsd.org/gallery/presentations/ast/2012_AsiaBSDCon/Tutorial_NETGRAPH.pdf) is a great introduction.
 
+Before changing netgraph, `pfatt.sh` checks for existing pfatt node names and hooks on the configured interfaces. If it finds a conflict or cannot inspect netgraph, it stops and reports the error without automatically removing nodes. Inspect the existing state with console access before taking recovery action. The check is not atomic and does not guarantee recovery from failures during setup; `opnatt.sh` does not yet include this preflight.
+
 Your netgraph should look something like this:
 
 ![netgraph](img/ngctl.png)
@@ -326,7 +328,7 @@ See [U-VERSE_TV.md](U-VERSE_TV.md)
 
 # Tests
 
-Run the offline DUID tests with `sh tests/test-gen-duid.sh`. They use synthetic inputs and do not exercise netgraph, the monitor, or platform compatibility.
+Run the offline tests with `sh tests/test-gen-duid.sh` and `sh tests/test-pfatt-preflight.sh`. They use synthetic inputs and mock network commands; they do not exercise real netgraph, the monitor, or platform compatibility.
 
 # References
 

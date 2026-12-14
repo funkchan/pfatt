@@ -10,12 +10,64 @@ getTimestamp(){
     echo `date "+%Y-%m-%d %H:%M:%S :: [pfatt.sh] ::"`
 }
 
+preflight() {
+    if ! nodes=$(/usr/sbin/ngctl list); then
+        message="Cannot inspect netgraph; no network changes made."
+    elif ! message=$(printf '%s\n' "$nodes" | awk -v ont="$ONT_IF" -v rg="$RG_IF" '
+        NR == 1 {
+            if ($1 != "There" || $2 != "are" || $3 !~ /^[0-9]+$/ ||
+                $4 != "total" || $5 != "nodes:") {
+                print "Unexpected netgraph listing."
+                exit 2
+            }
+            expected = $3
+            next
+        }
+        NF == 0 { next }
+        $1 != "Name:" || $3 != "Type:" || $5 != "ID:" ||
+        $7 != "Num" || $8 != "hooks:" || $9 !~ /^[0-9]+$/ {
+            print "Unexpected netgraph node entry."
+            invalid = 1
+            next
+        }
+        {
+            seen++
+            if ($2 == "o2m" || $2 == "vlan0" || $2 == "ngeth0" ||
+                $2 == "waneapfilter" || $2 == "laneapfilter") {
+                print "Conflicting netgraph node: " $2
+                conflict = 1
+            }
+            if (($2 == ont || $2 == rg) && ($4 != "ether" || $9 != 0)) {
+                print "Interface netgraph node is in use or not an ether node: " $2
+                conflict = 1
+            }
+        }
+        END {
+            if (NR == 0 || seen != expected || invalid) {
+                print "Cannot reliably inspect netgraph."
+                exit 2
+            }
+            if (conflict) exit 1
+        }
+    '); then
+        message="$message
+Netgraph preflight failed; no network changes made."
+    else
+        return 0
+    fi
+    printf '%s\n' "$message"
+    printf '%s\n' "$message" >&2
+    return 1
+}
+
 {
     echo "$(getTimestamp) pfSense + AT&T U-verse Residential Gateway for true bridge mode"
     echo "$(getTimestamp) Configuration: "
     echo "$(getTimestamp)        ONT_IF: $ONT_IF"
     echo "$(getTimestamp)         RG_IF: $RG_IF"
     echo "$(getTimestamp) RG_ETHER_ADDR: $RG_ETHER_ADDR"
+
+    preflight
 
     echo -n "$(getTimestamp) attaching interfaces to ng_ether... "
     /usr/local/bin/php -r "pfSense_ngctl_attach('.', '$ONT_IF');"
