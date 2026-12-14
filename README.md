@@ -65,6 +65,8 @@ But enough talk. Now for the fun part!
 * Local or console access to pfSense
 * pfSense 2.4.5 running on amd64 architecture _(If you are running pfSense 2.4.4 please see instruction in the [Before-pfSense-2.4.5 branch](https://github.com/MonkWho/pfatt/blob/Before-pfSense-2.4.5/README.md))_
 
+These are historical instructions, not a current compatibility matrix. This repository's tests do not validate the network bypass on pfSense 2.6.0 or newer releases. The OPNsense instructions below refer to 20.1. Check the relevant platform and module availability before deployment, and retain console access.
+
 At this time there is a bug in pFsense 2.4.5 and [ng_etf module is only included in pFsense 2.4.5 _amd64 build_](
 https://redmine.pfsense.org/issues/10463). Should be fixed in 2.4.5-p1.
 
@@ -90,7 +92,7 @@ If you only have two NICs, you can buy this cheap USB 100Mbps NIC [from Amazon](
     ssh root@pfsense chmod +x /root/bin/pfatt.sh
     ```
 
-    **NOTE:** If you have the 5268AC, you'll also need to install `pfatt-5268AC-startup.sh` and `pfatt-5268.sh`. The scripts monitor your connection and disable or enable the EAP bridging as needed. It's a hacky workaround, but it enables you to keep your 5268AC connected, avoid EAP-Logoffs and survive reboots. Consider changing the `PING_HOST` in `pfatt-5268AC.sh` to a reliable host. Then perform these additional steps to install:
+    **NOTE:** If you have the 5268AC, you'll also need to install `pfatt-5268AC-startup.sh` and `pfatt-5268AC.sh`. The scripts monitor your connection and disable or enable the EAP bridging as needed. It's a hacky workaround, but it enables you to keep your 5268AC connected, avoid EAP-Logoffs and survive reboots. Consider changing the `PING_HOST` in `pfatt-5268AC.sh` to a reliable host. Then perform these additional steps to install:
     ```
     scp bin/pfatt-5268AC-startup.sh root@pfsense:/usr/local/etc/rc.d/pfatt-5268AC-startup.sh
     scp bin/pfatt-5268AC.sh root@pfsense:/root/bin/
@@ -123,7 +125,7 @@ If everything is setup correctly, netgraph should be bridging EAP traffic betwee
 
 Once your netgraph setup is in place and working, there aren't any netgraph changes required to the setup to get IPv6 working. These instructions can also be followed with a different bypass method other than the netgraph method. Big thanks to @pyrodex1980's [post](http://www.dslreports.com/forum/r32118263-) on DSLReports for sharing your notes.
 
-This setup assumes you have a fairly recent version of pfSense. I'm using 2.4.5.
+These instructions were written for pfSense 2.4.5; their compatibility with other releases has not been established here.
 
 **DUID Setup**
 
@@ -175,6 +177,10 @@ That's it! Now your clients should be receiving public IPv6 addresses via DHCP6.
 ## Logging
 
 Output from `pfatt.sh` and `pfatt-5268AC.sh` can be found in `/var/log/pfatt.log`.
+
+The log can contain the residential gateway's MAC address. Redact MAC and IP addresses, serial numbers, DUIDs, hostnames, usernames, and other identifying details before sharing logs or captures.
+
+The 5268AC monitor uses a single ping target to decide when to change EAP bridging; a failed ping alone does not establish an authentication failure. Before changing recovery behavior, correlate existing logs and interface counters with the time of an outage.
 
 ## tcpdump
 
@@ -261,6 +267,8 @@ $ ngctl show ue0:
 
 `pfatt.sh` expects a clean netgraph before it can be ran. To reset a broken netgraph state, try this:
 
+**Warning:** These commands change networking and can interrupt connectivity. Do not run them for routine diagnostics; use console access and plan recovery first.
+
 ```shell
 /usr/sbin/ngctl shutdown waneapfilter:
 /usr/sbin/ngctl shutdown laneapfilter:
@@ -315,6 +323,10 @@ I haven't tried this with native FreeBSD, but I imagine the process is ultimatel
 # U-verse TV
 
 See [U-VERSE_TV.md](U-VERSE_TV.md)
+
+# Tests
+
+Run the offline DUID tests with `sh tests/test-gen-duid.sh`. They use synthetic inputs and do not exercise netgraph, the monitor, or platform compatibility.
 
 # References
 

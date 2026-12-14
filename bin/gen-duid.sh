@@ -1,19 +1,32 @@
 #!/bin/sh
-ascii2hex() { echo -n "$*" | awk 'BEGIN{for(n=0;n<256;n++)ord[sprintf("%c",n)]=n}{len=split($0,c,"");for(i=1;i<=len;i++)printf("%x",ord[c[i]])}'; }
+ascii2hex() { printf '%s' "$1" | LC_ALL=C awk 'BEGIN{for(n=0;n<256;n++)ord[sprintf("%c",n)]=n}{len=split($0,c,"");for(i=1;i<=len;i++)printf("%02x",ord[c[i]])}'; }
 
 printhexstring() { awk '{l=split($0,c,"");for(i=1;i<l-1;i=i+2)printf("%s:",substr($0,i,2));print(substr($0,l-1,2))}'; }
 
 echo
 echo "Step 1) RG information"
 echo
-while read -p "  Manufacturer [1=Pace, 2=Motorola/Arris]: " mfg; do
-        ([ "$mfg" = "1" ] || [ "$mfg" = "2" ]) && break
+while :; do
+        printf '  Manufacturer [1=Pace, 2=Motorola/Arris]: '
+        if ! IFS= read -r mfg; then
+                printf '\nManufacturer is required.\n' >&2
+                exit 1
+        fi
+        [ "$mfg" = "1" ] || [ "$mfg" = "2" ] || continue
+        break
 done
-while read -p "  Serial number: " serial; do [ -n "$serial" ] && break; done
+while :; do
+        printf '  Serial number: '
+        if ! IFS= read -r serial; then
+                printf '\nSerial number is required.\n' >&2
+                exit 1
+        fi
+        [ -n "$serial" ] && break
+done
 echo
 
 [ "$mfg" = "1" ] && mfg="00D09E" || mfg="001E46"
-echo -n "Identifier: "
+printf 'Identifier: '
 ascii2hex "$mfg-$serial" | printhexstring
 
 cat << EOF
