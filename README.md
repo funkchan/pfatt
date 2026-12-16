@@ -182,6 +182,16 @@ The log can contain the residential gateway's MAC address. Redact MAC and IP add
 
 The 5268AC monitor uses a single ping target to decide when to change EAP bridging; a failed ping alone does not establish an authentication failure. Before changing recovery behavior, correlate existing logs and interface counters with the time of an outage.
 
+### 5268AC EAP recovery
+
+Disconnecting an `ng_etf` match hook removes its associated filter rules. Reconnecting the hook alone does not restore EAPOL forwarding. In an isolated pfSense 2.6.0 / FreeBSD 12.3-STABLE lab, synthetic unicast EAPOL passed both ways initially, failed both ways after disconnect/reconnect, still failed with only the WAN-side rule restored, and passed again after restoring both rules. This tests the EtherType forwarding path, not real authentication or the cause of an unrelated outage.
+
+After connecting an absent EAP hook, the monitor now installs the `0x888e` rule on both ETF nodes before reporting `OK!`. If either rule fails, it logs the failure and removes only the newly connected EAP hook so a later failed-ping cycle can retry. A failed connect does not trigger cleanup. A cleanup failure is logged separately and requires manual inspection. Recovery-command stderr is included in the monitor log.
+
+The ping target, intervals, and successful-ping disconnect behavior are unchanged. Existing connections are left untouched when ping fails, including on monitor restart: an already-connected hook with missing filters is **not** automatically repaired. Hook presence and `OK!` indicate configuration steps, not verified packet delivery. Do not rerun `pfatt.sh` or tear down an active graph as an automatic recovery action.
+
+Run the mocked recovery checks with `sh tests/test-5268ac-recovery.sh`. All seven scenarios passed locally and under pfSense 2.6.0. In the isolated lab, a temporary monitor copy forced the ping-down branch without sending a ping and exited after one cycle. Two successive disconnect/recovery cycles each restored bidirectional synthetic unicast EAPOL forwarding. Kernel-level command failures, continuous operation with real ping decisions, multicast recovery, and real authentication remain unverified. Before deployment, test the updated monitor in your isolated environment; mocked checks alone cannot validate kernel forwarding.
+
 ## tcpdump
 
 Use tcpdump to watch the authentication, vlan and dhcp bypass process (see above). Run tcpdumps on the `$ONT_IF` interface and the `$RG_IF` interface:
