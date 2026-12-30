@@ -49,13 +49,15 @@ cat > "$dir/ifconfig" <<EOF
 #!/bin/sh
 echo "ifconfig \$*" >> "\$TRACE"
 if [ "\$1" = -a ]; then
-    cat <<'OUT'
+    cat <<OUT
 ont0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> metric 0 mtu 1500
 	options=81249b<RXCSUM,TXCSUM,VLAN_MTU,VLAN_HWTAGGING,VLAN_HWCSUM,LRO,WOL_MAGIC,VLAN_HWFILTER,VLAN_HWTSO>
 	ether $ont_mac
+	status: active
 rg0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> metric 0 mtu 1500
 	options=81249b<RXCSUM,TXCSUM,VLAN_MTU,VLAN_HWTAGGING,VLAN_HWCSUM,LRO,WOL_MAGIC,VLAN_HWFILTER,VLAN_HWTSO>
 	ether $rg_mac
+	status: active
 OUT
     exit 0
 fi
@@ -72,9 +74,22 @@ if [ \$# -eq 1 ] || [ "\$1" = -m ]; then
     printf '%s: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> metric 0 mtu 1500\n' "\$iface"
     printf '\toptions=81249b<RXCSUM,TXCSUM,VLAN_MTU,VLAN_HWTAGGING,VLAN_HWCSUM,LRO,WOL_MAGIC,VLAN_HWFILTER,VLAN_HWTSO>\n'
     printf '\tether %s\n' "\$mac"
+    printf '\tstatus: active\n'
 fi
 EOF
-chmod +x "$dir/ngctl" "$dir/php" "$dir/ifconfig"
+cat > "$dir/tcpdump" <<'EOF'
+#!/bin/sh
+echo "tcpdump $*" >> "$TRACE"
+exit 0
+EOF
+cat > "$dir/config.xml" <<'EOF'
+<interfaces>
+  <lan>
+    <if>lan0</if>
+  </lan>
+</interfaces>
+EOF
+chmod +x "$dir/ngctl" "$dir/php" "$dir/ifconfig" "$dir/tcpdump"
 
 cat > "$dir/pfatt.conf" <<EOF
 ONT_HWADDR=$ont_mac
@@ -86,7 +101,9 @@ EOF
 sed -e "s|/usr/sbin/ngctl|$dir/ngctl|g" \
     -e "s|/usr/local/bin/php|$dir/php|g" \
     -e "s|/sbin/ifconfig|$dir/ifconfig|g" \
+    -e "s|/usr/sbin/tcpdump|$dir/tcpdump|g" \
     -e "s|^CONF=/conf/pfatt.conf|CONF=$dir/pfatt.conf|" \
+    -e "s|^CONFIG_XML=/conf/config.xml|CONFIG_XML=$dir/config.xml|" \
     -e "s|^LOG=/var/log/pfatt.log|LOG=$dir/pfatt.log|" \
     "$root/bin/pfatt.sh" > "$dir/pfatt.sh"
 

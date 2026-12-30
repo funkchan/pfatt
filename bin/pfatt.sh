@@ -6,9 +6,12 @@ set -eu
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
 
 CONF=/conf/pfatt.conf
+CONFIG_XML=/conf/config.xml
 LOG=/var/log/pfatt.log
 MODE=setup
 CONFIRM=0
+DETECT_TIMEOUT=90
+DETECT_REASON=
 
 ONT_HWADDR=
 RG_HWADDR=
@@ -17,16 +20,25 @@ ONT_IF=
 RG_IF=
 ONT_IF_OVERRIDE=
 RG_IF_OVERRIDE=
+DETECT_ONT_IF=
+DETECT_RG_IF=
+DETECT_ONT_HWADDR=
+DETECT_RG_HWADDR=
+DETECT_RG_ETHER_ADDR=
 
 usage() {
     cat <<'EOF'
 Usage: pfatt.sh [--dry-run] [--status] [--reset --yes]
+       pfatt.sh --detect [--yes] [--detect-timeout SECONDS]
 
   (no args)     Build the pfatt netgraph and prepare ngeth0.
   --dry-run     Print setup or reset commands without running them.
   --status      Show netgraph nodes, o2m/filter hooks, and ngeth0 addresses.
   --reset       Tear down pfatt netgraph nodes. Requires --yes. Drops WAN.
-  --yes         Confirm --reset.
+  --detect      Learn ONT_HWADDR, RG_HWADDR, and RG_ETHER_ADDR from live NICs.
+  --detect-timeout SECONDS
+                How long --detect listens for EAPOL (default 90).
+  --yes         Confirm --reset or skip the --detect prompt.
 EOF
 }
 
@@ -86,6 +98,11 @@ load_config() {
         die "config file is not readable: $CONF"
     fi
 
+    ONT_HWADDR=
+    RG_HWADDR=
+    RG_ETHER_ADDR=
+    ONT_IF_OVERRIDE=
+    RG_IF_OVERRIDE=
     seen_ont_hwaddr=0
     seen_rg_hwaddr=0
     seen_rg_ether=0
@@ -186,6 +203,19 @@ load_config() {
 
 iface_ether() {
     /sbin/ifconfig "$1" | awk '$1 == "ether" { print tolower($2); exit }'
+}
+
+iface_has_carrier() {
+    /sbin/ifconfig "$1" 2>/dev/null | awk '
+        $1 == "status:" && $2 == "active" { found = 1 }
+        END { exit found ? 0 : 1 }
+    '
+}
+
+mac_present() {
+    matches=$(iface_for_mac "$1")
+    n=$(count_lines "$matches")
+    [ "$n" -ge 1 ]
 }
 
 resolve_one() {
@@ -485,6 +515,364 @@ reset_graph() {
     shutdown_node ngeth0
 }
 
+pfatt_nodes_present() {
+    if ! nodes=$(/usr/sbin/ngctl list); then
+        die "Cannot inspect netgraph; detect refused."
+    fi
+    printf '%s\n' "$nodes" | awk '
+        $1 == "Name:" && ($2 == "o2m" || $2 == "vlan0" || $2 == "ngeth0" ||
+            $2 == "waneapfilter" || $2 == "laneapfilter") { found = 1 }
+        END { exit found ? 0 : 1 }
+    '
+}
+
+refuse_detect_if_graph_up() {
+    if pfatt_nodes_present; then
+        die "pfatt netgraph nodes already exist; the authenticated gateway is quiet. Run --reset --yes first, or let the boot path handle detect before netgraph is built."
+    fi
+}
+
+assigned_interfaces() {
+    if [ ! -r "$CONFIG_XML" ]; then
+        die "cannot read $CONFIG_XML; refusing to detect so a LAN/OPT port cannot be chosen"
+    fi
+    awk '
+        /<interfaces>/ { inside = 1; next }
+        /<\/interfaces>/ { inside = 0 }
+        inside && match($0, /<if>[^<]+<\/if>/) {
+            value = substr($0, RSTART + 4, RLENGTH - 9)
+            print value
+        }
+    ' "$CONFIG_XML"
+}
+
+# Print candidate ifaces, one per line. Log every excluded NIC and why.
+collect_candidates() {
+    if ! assigned=$(assigned_interfaces); then
+        exit 1
+    fi
+    report=$(/sbin/ifconfig -a) || die "cannot inspect interfaces"
+    printf '%s\n' "$report" | awk -v assigned="$assigned" '
+        function excluded(name, reason) {
+            printf "exclude %s: %s\n", name, reason > "/dev/stderr"
+        }
+        function flush() {
+            if (iface == "") return
+            if (iface ~ /\./ || iface ~ /^(lo|enc|pflog|pfsync)[0-9]*$/ ||
+                iface ~ /^(ngeth|ovpn|tun|vlan|bridge|lagg|gif|gre|wg)/) {
+                excluded(iface, "not a physical NIC")
+                return
+            }
+            if (ether == "") {
+                excluded(iface, "no ether address")
+                return
+            }
+            if (status != "active") {
+                excluded(iface, "status is not active")
+                return
+            }
+            if (inet) {
+                excluded(iface, "has an IPv4 address")
+                return
+            }
+            if (inet6) {
+                excluded(iface, "has an IPv6 address")
+                return
+            }
+            n = split(assigned, names, /[[:space:]]+/)
+            for (i = 1; i <= n; i++) {
+                if (names[i] == "") continue
+                if (names[i] == iface || index(names[i], iface ".") == 1) {
+                    excluded(iface, "assigned to a pfSense interface")
+                    return
+                }
+            }
+            print iface
+        }
+        /^[^[:space:]]/ {
+            flush()
+            iface = $1
+            sub(/:$/, "", iface)
+            ether = ""
+            status = ""
+            inet = 0
+            inet6 = 0
+            next
+        }
+        $1 == "ether" { ether = tolower($2) }
+        $1 == "status:" { status = $2 }
+        $1 == "inet" { inet = 1 }
+        $1 == "inet6" { inet6 = 1 }
+        END { flush() }
+    '
+}
+
+is_unicast_mac() {
+    printf '%s\n' "$1" | awk '
+        BEGIN { ok = 0 }
+        {
+            split(tolower($0), b, ":")
+            if (length(b[1]) == 2) {
+                hex = "0123456789abcdef"
+                v = (index(hex, substr(b[1], 1, 1)) - 1) * 16 + (index(hex, substr(b[1], 2, 1)) - 1)
+                if (v % 2 == 0 && tolower($0) != "00:00:00:00:00:00") ok = 1
+            }
+        }
+        END { exit ok ? 0 : 1 }
+    '
+}
+
+eapol_source_mac() {
+    awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]$/ &&
+                    (i + 1) <= NF && $(i + 1) == ">") {
+                    print tolower($i)
+                    exit
+                }
+            }
+        }
+    ' "$1"
+}
+
+listen_for_eapol() {
+    candidates=$1
+    work=$2
+    : > "$work/pids"
+    for iface in $candidates; do
+        (
+            /usr/sbin/tcpdump -i "$iface" -e -n -c 1 'ether proto 0x888e' \
+                > "$work/$iface.out" 2> "$work/$iface.err" || true
+        ) &
+        printf '%s %s\n' "$iface" "$!" >> "$work/pids"
+    done
+
+    elapsed=0
+    while [ "$elapsed" -lt "$DETECT_TIMEOUT" ]; do
+        alive=0
+        while IFS= read -r line || [ -n "$line" ]; do
+            pid=${line#* }
+            if kill -0 "$pid" 2>/dev/null; then
+                alive=1
+            fi
+        done < "$work/pids"
+        if [ "$alive" -eq 0 ]; then
+            break
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        pid=${line#* }
+        if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+        fi
+        wait "$pid" 2>/dev/null || true
+    done < "$work/pids"
+}
+
+detect_roles() {
+    refuse_detect_if_graph_up
+
+    printf '%s detect: collecting candidate NICs\n' "$(getTimestamp)"
+    candidates=$(collect_candidates)
+    if [ -z "$candidates" ]; then
+        die "detect found no candidate NICs"
+    fi
+    printf '%s detect: candidates: %s\n' "$(getTimestamp)" "$(printf '%s' "$candidates" | tr '\n' ' ')"
+
+    work=$(mktemp -d /tmp/pfatt-detect.XXXXXXXX)
+    trap 'rm -rf "$work"' EXIT
+
+    printf '%s detect: listening for EAPOL for %s seconds\n' "$(getTimestamp)" "$DETECT_TIMEOUT"
+    listen_for_eapol "$candidates" "$work"
+
+    hits=
+    hit_count=0
+    for iface in $candidates; do
+        src=
+        if [ -s "$work/$iface.out" ]; then
+            src=$(eapol_source_mac "$work/$iface.out")
+        fi
+        if [ -n "$src" ] && is_mac "$src" && is_unicast_mac "$src"; then
+            printf '%s detect: EAPOL on %s from unicast source\n' "$(getTimestamp)" "$iface"
+            hits="$hits $iface"
+            hit_count=$((hit_count + 1))
+            DETECT_RG_IF=$iface
+            DETECT_RG_ETHER_ADDR=$src
+        elif [ -n "$src" ]; then
+            printf '%s detect: ignoring EAPOL on %s because the source MAC is not unicast\n' \
+                "$(getTimestamp)" "$iface"
+        fi
+    done
+
+    if [ "$hit_count" -eq 0 ]; then
+        printf '%s detect: no EAPOL frames seen. candidates:\n' "$(getTimestamp)"
+        for iface in $candidates; do
+            printf '  %s\n' "$iface"
+        done
+        rm -rf "$work"
+        trap - EXIT
+        die "detect failed: zero ports saw EAPOL"
+    fi
+    if [ "$hit_count" -gt 1 ]; then
+        printf '%s detect: more than one port saw EAPOL:%s\n' "$(getTimestamp)" "$hits"
+        rm -rf "$work"
+        trap - EXIT
+        die "detect failed: multiple EAPOL ports"
+    fi
+
+    DETECT_RG_HWADDR=$(iface_ether "$DETECT_RG_IF")
+    if [ -z "$DETECT_RG_HWADDR" ] || ! is_mac "$DETECT_RG_HWADDR"; then
+        rm -rf "$work"
+        trap - EXIT
+        die "detect failed: RG NIC has no usable MAC"
+    fi
+
+    remain=
+    remain_count=0
+    for iface in $candidates; do
+        if [ "$iface" != "$DETECT_RG_IF" ]; then
+            remain="$remain $iface"
+            remain_count=$((remain_count + 1))
+        fi
+    done
+    if [ "$remain_count" -ne 1 ]; then
+        printf '%s detect: remaining ONT candidates:%s\n' "$(getTimestamp)" "$remain"
+        rm -rf "$work"
+        trap - EXIT
+        die "detect failed: expected exactly one remaining ONT candidate"
+    fi
+    DETECT_ONT_IF=
+    for iface in $remain; do
+        DETECT_ONT_IF=$iface
+    done
+    if [ -z "$DETECT_ONT_IF" ]; then
+        die "detect failed: expected exactly one remaining ONT candidate"
+    fi
+    DETECT_ONT_HWADDR=$(iface_ether "$DETECT_ONT_IF")
+    if [ -z "$DETECT_ONT_HWADDR" ] || ! is_mac "$DETECT_ONT_HWADDR"; then
+        rm -rf "$work"
+        trap - EXIT
+        die "detect failed: ONT NIC has no usable MAC"
+    fi
+    if [ "$(tolower_mac "$DETECT_ONT_HWADDR")" = "$(tolower_mac "$DETECT_RG_HWADDR")" ]; then
+        rm -rf "$work"
+        trap - EXIT
+        die "detect failed: ONT and RG resolved to the same MAC"
+    fi
+
+    rm -rf "$work"
+    trap - EXIT
+}
+
+show_detect_result() {
+    printf 'Detected pfatt ports:\n'
+    printf '  ONT interface: %s\n' "$DETECT_ONT_IF"
+    printf '  RG interface:  %s\n' "$DETECT_RG_IF"
+    printf '  ONT_HWADDR=%s\n' "$DETECT_ONT_HWADDR"
+    printf '  RG_HWADDR=%s\n' "$DETECT_RG_HWADDR"
+    printf '  RG_ETHER_ADDR=%s\n' "$DETECT_RG_ETHER_ADDR"
+}
+
+confirm_detect() {
+    if [ "$CONFIRM" -eq 1 ]; then
+        return 0
+    fi
+    printf 'Write these values to %s? [y/N] ' "$CONF"
+    if ! IFS= read -r answer; then
+        die "detect cancelled; config not written"
+    fi
+    case $answer in
+        y|Y|yes|YES) return 0 ;;
+        *) die "detect cancelled; config not written" ;;
+    esac
+}
+
+write_detected_config() {
+    bak=${CONF}.bak
+    if [ -f "$CONF" ]; then
+        if ! cp "$CONF" "$bak"; then
+            die "could not back up $CONF to $bak"
+        fi
+        chmod 600 "$bak" || true
+        printf '%s detect: backed up existing config to %s\n' "$(getTimestamp)" "$bak"
+    fi
+    tmp=${CONF}.tmp
+    umask 077
+    cat > "$tmp" <<EOF
+# Generated by pfatt.sh --detect. Placeholders are replaced with learned values.
+ONT_HWADDR=$DETECT_ONT_HWADDR
+RG_HWADDR=$DETECT_RG_HWADDR
+RG_ETHER_ADDR=$DETECT_RG_ETHER_ADDR
+LOG=$LOG
+EOF
+    chmod 600 "$tmp"
+    mv "$tmp" "$CONF"
+    chmod 600 "$CONF"
+    printf '%s detect: wrote %s\n' "$(getTimestamp)" "$CONF"
+}
+
+run_detect() {
+    interactive=$1
+    detect_roles
+    show_detect_result
+    if [ "$interactive" -eq 1 ]; then
+        confirm_detect
+    fi
+    write_detected_config
+}
+
+saved_port_for_mac() {
+    mac=$1
+    override=$2
+    if [ -n "$override" ]; then
+        printf '%s\n' "$override"
+        return 0
+    fi
+    matches=$(iface_for_mac "$mac")
+    n=$(count_lines "$matches")
+    if [ "$n" -eq 1 ]; then
+        printf '%s\n' "$matches"
+        return 0
+    fi
+    return 1
+}
+
+boot_detect_reason() {
+    DETECT_REASON=
+    if [ ! -f "$CONF" ]; then
+        DETECT_REASON="config file is missing"
+        return 0
+    fi
+    load_config
+    if ! mac_present "$ONT_HWADDR"; then
+        DETECT_REASON="saved ONT MAC is not present on any NIC"
+        return 0
+    fi
+    if ! mac_present "$RG_HWADDR"; then
+        DETECT_REASON="saved RG MAC is not present on any NIC"
+        return 0
+    fi
+    if ! ont_port=$(saved_port_for_mac "$ONT_HWADDR" "$ONT_IF_OVERRIDE"); then
+        return 1
+    fi
+    if ! rg_port=$(saved_port_for_mac "$RG_HWADDR" "$RG_IF_OVERRIDE"); then
+        return 1
+    fi
+    if ! iface_has_carrier "$ont_port"; then
+        DETECT_REASON="saved ONT port has no carrier"
+        return 0
+    fi
+    if ! iface_has_carrier "$rg_port"; then
+        DETECT_REASON="saved RG port has no carrier"
+        return 0
+    fi
+    return 1
+}
+
 parse_args() {
     while [ $# -gt 0 ]; do
         case $1 in
@@ -512,6 +900,19 @@ parse_args() {
                     MODE=reset
                 fi
                 ;;
+            --detect)
+                if [ "$MODE" != setup ]; then
+                    die "--detect cannot be combined with other modes"
+                fi
+                MODE=detect
+                ;;
+            --detect-timeout)
+                if [ $# -lt 2 ]; then
+                    die "--detect-timeout requires a value"
+                fi
+                DETECT_TIMEOUT=$2
+                shift
+                ;;
             --yes)
                 CONFIRM=1
                 ;;
@@ -526,8 +927,15 @@ parse_args() {
         esac
         shift
     done
-    if [ "$CONFIRM" -eq 1 ] && [ "$MODE" != reset ] && [ "$MODE" != dry-run-reset ]; then
-        die "--yes is only valid with --reset"
+    if [ "$CONFIRM" -eq 1 ] && [ "$MODE" != reset ] && [ "$MODE" != dry-run-reset ] &&
+        [ "$MODE" != detect ]; then
+        die "--yes is only valid with --reset or --detect"
+    fi
+    case $DETECT_TIMEOUT in
+        ''|*[!0-9]*) die "--detect-timeout must be a positive integer" ;;
+    esac
+    if [ "$DETECT_TIMEOUT" -lt 1 ]; then
+        die "--detect-timeout must be a positive integer"
     fi
 }
 
@@ -536,6 +944,23 @@ parse_args "$@"
 if [ "$MODE" = status ]; then
     show_status
     exit $?
+fi
+
+if [ "$MODE" = detect ]; then
+    if [ "$CONFIRM" -eq 1 ]; then
+        run_detect 0
+    else
+        run_detect 1
+    fi
+    exit 0
+fi
+
+if [ "$MODE" = setup ]; then
+    if boot_detect_reason; then
+        printf '%s auto-detect: %s\n' "$(getTimestamp)" "$DETECT_REASON" >> "$LOG"
+        # Keep set -e active: wrapping this in `if` would ignore detect failures.
+        { run_detect 0; } >> "$LOG" 2>&1
+    fi
 fi
 
 load_config

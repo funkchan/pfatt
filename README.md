@@ -96,13 +96,22 @@ This `bin/pfatt.sh` path is written for pfSense 2.6.0 (FreeBSD 12.3) with an AT&
     ```
     Optional `ONT_IF` / `RG_IF` values pin an interface name. An explicit name wins over the MAC lookup. Leave them unset unless you need to override discovery.
 
-    **Moving ports:** if you move the ONT or gateway to a different NIC, update only the MAC addresses in `/conf/pfatt.conf`. The script resolves the current interface names at boot.
+    You can also learn the three MAC values with `--detect`. The BGW210 sends EAPOL-Start frames while it is unauthenticated, so run detect before netgraph is built, or after `--reset --yes`. Detect ignores virtual interfaces, ports with no carrier, ports that already have an address, and any NIC assigned in `/conf/config.xml`. It listens for up to 90 seconds by default (`--detect-timeout`). On success it shows the chosen interfaces and asks `y/N` before writing `/conf/pfatt.conf` (mode 600) and backing up any existing file to `/conf/pfatt.conf.bak`. `--detect --yes` skips the prompt.
+    ```
+    /root/bin/pfatt.sh --detect
+    /root/bin/pfatt.sh --detect --yes
+    ```
+
+    A normal boot run auto-detects, without prompting, only when `/conf/pfatt.conf` is missing, a saved MAC is no longer present on any NIC, or the saved ONT or RG port has no carrier. The no-carrier case is what catches a cable move: the old MACs are still in the box, but those ports no longer have link. If auto-detect fails, the script logs the error and exits without building netgraph. Otherwise the saved config is used unchanged.
+
+    **Moving ports / cables:** move the cables and reboot, which re-detects from the no-carrier trigger, or run `/root/bin/pfatt.sh --reset --yes` and then `/root/bin/pfatt.sh --detect`. After a successful detect, reboot or run the script again so netgraph is built from the new MACs.
 
     Useful checks, from console or SSH:
     ```
     /root/bin/pfatt.sh --dry-run
     /root/bin/pfatt.sh --status
     /root/bin/pfatt.sh --reset --yes
+    /root/bin/pfatt.sh --detect
     ```
     `--reset --yes` tears down the pfatt netgraph nodes and drops WAN. Do not run it for routine diagnostics.
 
@@ -354,7 +363,7 @@ See [U-VERSE_TV.md](U-VERSE_TV.md)
 
 # Tests
 
-Run the offline tests with `sh tests/test-gen-duid.sh`, `sh tests/test-pfatt-preflight.sh`, and `sh tests/test-pfatt.sh`. They use synthetic inputs and mock network commands; they do not exercise real netgraph, the monitor, or platform compatibility.
+Run the offline tests with `sh tests/test-gen-duid.sh`, `sh tests/test-pfatt-preflight.sh`, `sh tests/test-pfatt.sh`, and `sh tests/test-pfatt-detect.sh`. They use synthetic inputs and mock network commands; they do not exercise real netgraph, the monitor, or platform compatibility.
 
 # References
 

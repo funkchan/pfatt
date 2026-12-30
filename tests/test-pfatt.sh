@@ -48,6 +48,7 @@ emit_iface() {
     printf '\t%s\n' "\$opts"
     printf '\tcapabilities=%s\n' "\${opts#options=}"
     printf '\tether %s\n' "\$mac"
+    printf '\tstatus: active\n'
 }
 
 if [ "\$1" = -a ]; then
@@ -139,12 +140,26 @@ cat > "$dir/php" <<'EOF'
 #!/bin/sh
 echo "php $*" >> "$TRACE"
 EOF
-chmod +x "$dir/ngctl" "$dir/php" "$dir/ifconfig"
+cat > "$dir/tcpdump" <<'EOF'
+#!/bin/sh
+echo "tcpdump $*" >> "$TRACE"
+exit 0
+EOF
+cat > "$dir/config.xml" <<'EOF'
+<interfaces>
+  <lan>
+    <if>lan0</if>
+  </lan>
+</interfaces>
+EOF
+chmod +x "$dir/ngctl" "$dir/php" "$dir/ifconfig" "$dir/tcpdump"
 
 sed -e "s|/usr/sbin/ngctl|$dir/ngctl|g" \
     -e "s|/usr/local/bin/php|$dir/php|g" \
     -e "s|/sbin/ifconfig|$dir/ifconfig|g" \
+    -e "s|/usr/sbin/tcpdump|$dir/tcpdump|g" \
     -e "s|^CONF=/conf/pfatt.conf|CONF=$dir/pfatt.conf|" \
+    -e "s|^CONFIG_XML=/conf/config.xml|CONFIG_XML=$dir/config.xml|" \
     -e "s|^LOG=/var/log/pfatt.log|LOG=$dir/pfatt.log|" \
     "$root/bin/pfatt.sh" > "$dir/pfatt.sh"
 
@@ -180,15 +195,17 @@ grep -q '^ngctl mkpeer rg0:' "$dir/trace" || fail 'case-insensitive MAC lookup d
 pass 'MAC lookup is case-insensitive'
 IFCONFIG_SCENARIO=default
 
-# Missing MAC.
+# Missing MAC now triggers boot auto-detect. With no EAPOL fixture here,
+# detect must fail and must not build netgraph.
 write_config
 IFCONFIG_SCENARIO=missing-ont
 if run_script; then
     fail 'missing MAC unexpectedly succeeded'
 fi
-grep -q 'no interface found for ONT MAC' "$dir/output" || fail 'missing MAC did not report a clear error'
+grep -q 'auto-detect: saved ONT MAC is not present on any NIC' "$dir/pfatt.log" ||
+    fail 'missing MAC did not trigger auto-detect'
 grep -q 'php ' "$dir/trace" && fail 'missing MAC made changes'
-pass 'missing MAC fails clearly'
+pass 'missing MAC triggers auto-detect and fails without netgraph'
 IFCONFIG_SCENARIO=default
 
 # Duplicate MAC.
@@ -197,7 +214,9 @@ IFCONFIG_SCENARIO=duplicate-ont
 if run_script; then
     fail 'duplicate MAC unexpectedly succeeded'
 fi
-grep -q 'multiple interfaces found for ONT MAC' "$dir/output" || fail 'duplicate MAC did not report a clear error'
+grep -q 'multiple interfaces found for ONT MAC' "$dir/output" ||
+    grep -q 'multiple interfaces found for ONT MAC' "$dir/pfatt.log" ||
+    fail 'duplicate MAC did not report a clear error'
 pass 'duplicate MAC fails clearly'
 IFCONFIG_SCENARIO=default
 
@@ -211,13 +230,15 @@ grep -Eq 'same interface|does not match the configured MAC' "$dir/output" ||
     fail 'same interface did not fail clearly'
 pass 'ONT and RG resolving to the same interface fails clearly'
 
-# Config validation: missing file.
+# Config validation: missing file now triggers boot auto-detect.
 rm -f "$dir/pfatt.conf"
 if run_script; then
     fail 'missing config unexpectedly succeeded'
 fi
-grep -q 'config file not found' "$dir/output" || fail 'missing config did not fail clearly'
-pass 'missing config fails clearly'
+grep -q 'auto-detect: config file is missing' "$dir/pfatt.log" ||
+    fail 'missing config did not trigger auto-detect'
+grep -q 'php ' "$dir/trace" && fail 'missing config built netgraph'
+pass 'missing config triggers auto-detect and fails without netgraph'
 
 # Config validation: invalid MAC / placeholders.
 write_config 'xx:xx:xx:xx:xx:xx' "$rg_mac" "$gw_mac"
