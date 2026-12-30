@@ -3,7 +3,10 @@ set -eu
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 dir=$(mktemp -d /tmp/pfatt.XXXXXXXX)
-trap 'rm -rf "$dir"' 0
+logdir=/var/log/pfatt-tests
+mkdir -p "$logdir"
+logfile=$logdir/$(basename "$dir").log
+trap 'rm -rf "$dir" "$logfile"' 0
 
 ont_mac=02:00:00:00:00:01
 rg_mac=02:00:00:00:00:02
@@ -22,7 +25,7 @@ fail() {
     printf 'FAIL: %s\n' "$1" >&2
     if [ -f "$dir/output" ]; then cat "$dir/output" >&2; fi
     if [ -f "$dir/trace" ]; then printf 'trace:\n' >&2; cat "$dir/trace" >&2; fi
-    if [ -f "$dir/pfatt.log" ]; then printf 'log:\n' >&2; cat "$dir/pfatt.log" >&2; fi
+    if [ -f "$logfile" ]; then printf 'log:\n' >&2; cat "$logfile" >&2; fi
     exit 1
 }
 
@@ -160,8 +163,9 @@ sed -e "s|/usr/sbin/ngctl|$dir/ngctl|g" \
     -e "s|/usr/sbin/tcpdump|$dir/tcpdump|g" \
     -e "s|^CONF=/conf/pfatt.conf|CONF=$dir/pfatt.conf|" \
     -e "s|^CONFIG_XML=/conf/config.xml|CONFIG_XML=$dir/config.xml|" \
-    -e "s|^LOG=/var/log/pfatt.log|LOG=$dir/pfatt.log|" \
+    -e "s|^LOG=/var/log/pfatt.log|LOG=$logfile|" \
     -e "s|^CARRIER_TIMEOUT=10|CARRIER_TIMEOUT=1|" \
+    -e "s|^LINK_WAIT=60|LINK_WAIT=1|" \
     "$root/bin/pfatt.sh" > "$dir/pfatt.sh"
 
 write_config() {
@@ -169,7 +173,7 @@ write_config() {
 ONT_HWADDR=${1:-$ont_mac}
 RG_HWADDR=${2:-$rg_mac}
 RG_ETHER_ADDR=${3:-$gw_mac}
-LOG=$dir/pfatt.log
+LOG=$logfile
 EOF
     if [ "${4:-}" ]; then
         printf '%s\n' "$4" >> "$dir/pfatt.conf"
@@ -178,7 +182,7 @@ EOF
 
 run_script() {
     : > "$dir/trace"
-    : > "$dir/pfatt.log"
+    : > "$logfile"
     : > "$dir/output"
     TRACE=$dir/trace IFCONFIG_SCENARIO=${IFCONFIG_SCENARIO:-default} \
         NGCTL_SCENARIO=${NGCTL_SCENARIO:-} ONT_OPTS=${ONT_OPTS:-} \
@@ -203,7 +207,7 @@ IFCONFIG_SCENARIO=missing-ont
 if run_script; then
     fail 'missing MAC unexpectedly succeeded'
 fi
-grep -q 'auto-detect: saved ONT MAC is not present on any NIC' "$dir/pfatt.log" ||
+grep -q 'auto-detect: saved ONT MAC is not present on any NIC' "$logfile" ||
     fail 'missing MAC did not trigger auto-detect'
 grep -q 'php ' "$dir/trace" && fail 'missing MAC made changes'
 grep -q 'ngctl mkpeer' "$dir/trace" && fail 'missing MAC built netgraph'
@@ -217,7 +221,7 @@ if run_script; then
     fail 'duplicate MAC unexpectedly succeeded'
 fi
 grep -q 'multiple interfaces found for ONT MAC' "$dir/output" ||
-    grep -q 'multiple interfaces found for ONT MAC' "$dir/pfatt.log" ||
+    grep -q 'multiple interfaces found for ONT MAC' "$logfile" ||
     fail 'duplicate MAC did not report a clear error'
 pass 'duplicate MAC fails clearly'
 IFCONFIG_SCENARIO=default
@@ -237,7 +241,7 @@ rm -f "$dir/pfatt.conf"
 if run_script; then
     fail 'missing config unexpectedly succeeded'
 fi
-grep -q 'auto-detect: config file is missing' "$dir/pfatt.log" ||
+grep -q 'auto-detect: config file is missing' "$logfile" ||
     fail 'missing config did not trigger auto-detect'
 grep -q 'php ' "$dir/trace" && fail 'missing config built netgraph'
 pass 'missing config triggers auto-detect and fails without netgraph'
@@ -254,7 +258,7 @@ pass 'invalid MAC fails clearly'
 cat > "$dir/pfatt.conf" <<EOF
 RG_HWADDR=$rg_mac
 RG_ETHER_ADDR=$gw_mac
-LOG=$dir/pfatt.log
+LOG=$logfile
 EOF
 if run_script; then
     fail 'missing ONT_HWADDR unexpectedly succeeded'
@@ -293,7 +297,7 @@ NGCTL_SCENARIO=conflict
 if run_script; then
     fail 'preflight conflict unexpectedly succeeded'
 fi
-grep -q 'Conflicting netgraph node: o2m' "$dir/pfatt.log" || fail 'preflight conflict was not logged'
+grep -q 'Conflicting netgraph node: o2m' "$logfile" || fail 'preflight conflict was not logged'
 grep -q 'php ' "$dir/trace" && fail 'preflight conflict made changes'
 grep -q 'ifconfig ont0 promisc' "$dir/trace" && fail 'preflight conflict changed interface flags'
 pass 'preflight conflict stops before changes'
@@ -308,7 +312,7 @@ fi
 grep -q '^ifconfig ont0 promisc -vlanhwtag$' "$dir/trace" || fail 'did not clear only VLAN_HWTAGGING'
 grep -q -- '-vlanhwfilter' "$dir/trace" && fail 'cleared vlanhwfilter that the NIC did not report'
 grep -q -- '-vlanhwtso' "$dir/trace" && fail 'cleared vlanhwtso that the NIC did not report'
-grep -q 'applying promisc -vlanhwtag on ont0' "$dir/pfatt.log" || fail 'did not log applied flags'
+grep -q 'applying promisc -vlanhwtag on ont0' "$logfile" || fail 'did not log applied flags'
 pass 'capability-aware flags clear only reported VLAN_HWTAGGING'
 ONT_OPTS=
 

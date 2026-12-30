@@ -12,7 +12,13 @@ MODE=setup
 CONFIRM=0
 DETECT_TIMEOUT=90
 CARRIER_TIMEOUT=10
+LINK_WAIT=60
 DETECT_REASON=
+DETECT_WORK=
+DETECT_PIDFILE=
+DETECT_ONT_POSITIVE=0
+DETECT_USED_LEFTOVER=0
+DETECT_ALLOW_LEFTOVER=0
 
 ONT_HWADDR=
 RG_HWADDR=
@@ -41,6 +47,8 @@ Usage: pfatt.sh [--dry-run] [--status] [--reset --yes]
                 How long --detect listens for EAPOL (default 90).
   --carrier-timeout SECONDS
                 How long to wait for carrier after bringing a port up (default 10).
+  --link-wait SECONDS
+                Extra boot wait for a saved port that still has no carrier (default 60).
   --yes         Confirm --reset or skip the --detect prompt.
 EOF
 }
@@ -53,6 +61,78 @@ die() {
     printf '%s ERROR: %s\n' "$(getTimestamp)" "$*" >&2
     exit 1
 }
+
+is_symlink() {
+    [ -L "$1" ]
+}
+
+refuse_symlink() {
+    if is_symlink "$1"; then
+        die "$1 is a symlink; refusing to follow it"
+    fi
+}
+
+validate_log_path() {
+    case $LOG in
+        /var/log/?*) ;;
+        *) die "LOG must be an absolute path under /var/log" ;;
+    esac
+    case $LOG in
+        *..*) die "LOG must not contain .." ;;
+    esac
+}
+
+ensure_log_file() {
+    validate_log_path
+    refuse_symlink "$LOG"
+    if [ ! -e "$LOG" ]; then
+        ( umask 077; : > "$LOG" ) || die "cannot create $LOG"
+    fi
+    chmod 600 "$LOG" || die "cannot set mode 600 on $LOG"
+}
+
+conf_is_open() {
+    find "$1" \( -perm -0040 -o -perm -0004 \) | grep -q .
+}
+
+secure_conf_file() {
+    refuse_symlink "$CONF"
+    if [ -f "$CONF" ] && conf_is_open "$CONF"; then
+        printf '%s WARNING: %s is group- or world-readable; setting mode 600\n' \
+            "$(getTimestamp)" "$CONF" >&2
+        chmod 600 "$CONF" || die "cannot set mode 600 on $CONF"
+    fi
+}
+
+stop_detect_listeners() {
+    if [ -n "$DETECT_PIDFILE" ] && [ -f "$DETECT_PIDFILE" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            pid=${line#* }
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                kill "$pid" 2>/dev/null || true
+            fi
+            if [ -n "$pid" ]; then
+                wait "$pid" 2>/dev/null || true
+            fi
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                kill -9 "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+            fi
+        done < "$DETECT_PIDFILE"
+    fi
+    DETECT_PIDFILE=
+}
+
+cleanup_detect_runtime() {
+    stop_detect_listeners
+    if [ -n "$DETECT_WORK" ] && [ -d "$DETECT_WORK" ]; then
+        rm -rf "$DETECT_WORK"
+    fi
+    DETECT_WORK=
+}
+
+trap 'cleanup_detect_runtime' EXIT
+trap 'cleanup_detect_runtime; exit 1' INT TERM HUP
 
 is_mac() {
     printf '%s\n' "$1" | awk '
@@ -97,6 +177,8 @@ load_config() {
     if [ ! -f "$CONF" ]; then
         die "config file not found: $CONF"
     fi
+    refuse_symlink "$CONF"
+    secure_conf_file
     if [ ! -r "$CONF" ]; then
         die "config file is not readable: $CONF"
     fi
@@ -202,6 +284,7 @@ load_config() {
     if [ -z "$LOG" ]; then
         die "LOG must not be empty"
     fi
+    validate_log_path
 }
 
 iface_ether() {
@@ -251,8 +334,9 @@ iface_is_assigned() {
 
 wait_for_carrier() {
     iface=$1
+    limit=$2
     elapsed=0
-    while [ "$elapsed" -lt "$CARRIER_TIMEOUT" ]; do
+    while [ "$elapsed" -lt "$limit" ]; do
         if iface_has_carrier "$iface"; then
             return 0
         fi
@@ -274,7 +358,7 @@ bring_up_unassigned_port() {
     printf '%s bringing up unassigned port %s before carrier check\n' "$(getTimestamp)" "$iface"
     printf '%s bringing up unassigned port %s before carrier check\n' "$(getTimestamp)" "$iface" >> "$LOG"
     /sbin/ifconfig "$iface" up
-    wait_for_carrier "$iface" || true
+    wait_for_carrier "$iface" "$CARRIER_TIMEOUT" || true
 }
 
 bring_up_detect_ports() {
@@ -621,18 +705,75 @@ refuse_detect_if_graph_up() {
     fi
 }
 
-assigned_interfaces() {
-    if [ ! -r "$CONFIG_XML" ]; then
+xml_assigned_interfaces() {
+    if [ ! -e "$CONFIG_XML" ] || [ ! -r "$CONFIG_XML" ]; then
         die "cannot read $CONFIG_XML; refusing to detect so a LAN/OPT port cannot be chosen"
     fi
+    refuse_symlink "$CONFIG_XML"
     awk '
-        /<interfaces>/ { inside = 1; next }
-        /<\/interfaces>/ { inside = 0 }
-        inside && match($0, /<if>[^<]+<\/if>/) {
-            value = substr($0, RSTART + 4, RLENGTH - 9)
-            print value
+        function emit_token(tok) {
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", tok)
+            if (tok ~ /^[A-Za-z][A-Za-z0-9._]*$/) print tok
         }
+        function emit_list(text,    n, parts, i) {
+            gsub(/,/, " ", text)
+            n = split(text, parts, /[[:space:]]+/)
+            for (i = 1; i <= n; i++) emit_token(parts[i])
+        }
+        function tag_value(line, tag,    start, finish, open, closer) {
+            open = "<" tag ">"
+            closer = "</" tag ">"
+            start = index(line, open)
+            if (start == 0) return ""
+            line = substr(line, start + length(open))
+            finish = index(line, closer)
+            if (finish == 0) return ""
+            return substr(line, 1, finish - 1)
+        }
+        /<interfaces>/ { section = "interfaces" }
+        /<bridges>/ { section = "bridges" }
+        /<laggs>/ { section = "laggs" }
+        /<vlans>/ { section = "vlans" }
+        /<qinqs>/ { section = "qinqs" }
+        /<ppps>/ { section = "ppps" }
+        {
+            if (section == "interfaces" || section == "vlans" ||
+                section == "qinqs" || section == "ppps") {
+                value = tag_value($0, "if")
+                if (value != "") emit_token(value)
+            }
+            if (section == "bridges" || section == "laggs" || section == "ppps") {
+                value = tag_value($0, "members")
+                if (value != "") emit_list(value)
+                value = tag_value($0, "member")
+                if (value != "") emit_token(value)
+                value = tag_value($0, "ports")
+                if (value != "") emit_list(value)
+            }
+        }
+        /<\/interfaces>/ { if (section == "interfaces") section = "" }
+        /<\/bridges>/ { if (section == "bridges") section = "" }
+        /<\/laggs>/ { if (section == "laggs") section = "" }
+        /<\/vlans>/ { if (section == "vlans") section = "" }
+        /<\/qinqs>/ { if (section == "qinqs") section = "" }
+        /<\/ppps>/ { if (section == "ppps") section = "" }
     ' "$CONFIG_XML"
+}
+
+live_member_interfaces() {
+    /sbin/ifconfig -a | awk '
+        $1 == "member:" || $1 == "laggport:" { print $2 }
+    '
+}
+
+assigned_interfaces() {
+    xml=$(xml_assigned_interfaces) || exit 1
+    live=$(live_member_interfaces)
+    assigned=$(printf '%s\n%s\n' "$xml" "$live" | awk 'NF && !seen[$0]++')
+    if [ -z "$assigned" ]; then
+        die "parsed zero assigned interfaces from $CONFIG_XML; refusing to detect"
+    fi
+    printf '%s\n' "$assigned"
 }
 
 # Print candidate ifaces, one per line. Log every excluded NIC and why.
@@ -672,7 +813,7 @@ collect_candidates() {
             for (i = 1; i <= n; i++) {
                 if (names[i] == "") continue
                 if (names[i] == iface || index(names[i], iface ".") == 1) {
-                    excluded(iface, "assigned to a pfSense interface")
+                    excluded(iface, "assigned to a pfSense interface or a bridge/lagg/VLAN parent")
                     return
                 }
             }
@@ -733,11 +874,13 @@ eapol_source_mac() {
 listen_for_eapol() {
     candidates=$1
     work=$2
-    : > "$work/pids"
+    DETECT_WORK=$work
+    DETECT_PIDFILE=$work/pids
+    : > "$DETECT_PIDFILE"
     for iface in $candidates; do
         /usr/sbin/tcpdump -i "$iface" -e -n -c 1 'ether proto 0x888e' \
             > "$work/$iface.out" 2> "$work/$iface.err" &
-        printf '%s %s\n' "$iface" "$!" >> "$work/pids"
+        printf '%s %s\n' "$iface" "$!" >> "$DETECT_PIDFILE"
     done
 
     elapsed=0
@@ -748,7 +891,7 @@ listen_for_eapol() {
             if kill -0 "$pid" 2>/dev/null; then
                 alive=1
             fi
-        done < "$work/pids"
+        done < "$DETECT_PIDFILE"
         if [ "$alive" -eq 0 ]; then
             break
         fi
@@ -756,17 +899,7 @@ listen_for_eapol() {
         elapsed=$((elapsed + 1))
     done
 
-    while IFS= read -r line || [ -n "$line" ]; do
-        pid=${line#* }
-        if kill -0 "$pid" 2>/dev/null; then
-            kill "$pid" 2>/dev/null || true
-        fi
-        wait "$pid" 2>/dev/null || true
-        if kill -0 "$pid" 2>/dev/null; then
-            kill -9 "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-        fi
-    done < "$work/pids"
+    stop_detect_listeners
 }
 
 detect_roles() {
@@ -782,88 +915,137 @@ detect_roles() {
     printf '%s detect: candidates: %s\n' "$(getTimestamp)" "$(printf '%s' "$candidates" | tr '\n' ' ')"
 
     work=$(mktemp -d /tmp/pfatt-detect.XXXXXXXX)
-    trap 'rm -rf "$work"' EXIT
+    DETECT_WORK=$work
 
     printf '%s detect: listening for EAPOL for %s seconds\n' "$(getTimestamp)" "$DETECT_TIMEOUT"
     listen_for_eapol "$candidates" "$work"
 
-    hits=
-    hit_count=0
+    DETECT_ONT_POSITIVE=0
+    DETECT_USED_LEFTOVER=0
+    DETECT_RG_IF=
+    DETECT_RG_ETHER_ADDR=
+    DETECT_ONT_IF=
+    rg_count=0
+    ont_count=0
+    : > "$work/sources"
+
     for iface in $candidates; do
         src=
+        start=0
         if [ -s "$work/$iface.out" ]; then
             src=$(eapol_source_mac "$work/$iface.out")
+            if grep -qi 'eapol start' "$work/$iface.out"; then
+                start=1
+            fi
         fi
         if [ -n "$src" ] && is_mac "$src" && is_unicast_mac "$src"; then
+            printf '%s %s %s\n' "$iface" "$src" "$start" >> "$work/sources"
             printf '%s detect: EAPOL on %s from unicast source\n' "$(getTimestamp)" "$iface"
-            hits="$hits $iface"
-            hit_count=$((hit_count + 1))
-            DETECT_RG_IF=$iface
-            DETECT_RG_ETHER_ADDR=$src
         elif [ -n "$src" ]; then
             printf '%s detect: ignoring EAPOL on %s because the source MAC is not unicast\n' \
                 "$(getTimestamp)" "$iface"
         fi
     done
 
-    if [ "$hit_count" -eq 0 ]; then
-        printf '%s detect: no EAPOL frames seen. candidates:\n' "$(getTimestamp)"
-        for iface in $candidates; do
-            printf '  %s\n' "$iface"
-        done
-        rm -rf "$work"
-        trap - EXIT
-        die "detect failed: zero ports saw EAPOL"
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ -n "$line" ] || continue
+        iface=${line%% *}
+        rest=${line#* }
+        src=${rest%% *}
+        start=${rest#* }
+        if [ "$start" = 1 ]; then
+            rg_count=$((rg_count + 1))
+            DETECT_RG_IF=$iface
+            DETECT_RG_ETHER_ADDR=$src
+        fi
+    done < "$work/sources"
+
+    if [ "$rg_count" -eq 0 ]; then
+        # Fall back to a unique unicast EAPOL source when no Start frame was labeled.
+        eapol_count=0
+        while IFS= read -r line || [ -n "$line" ]; do
+            [ -n "$line" ] || continue
+            eapol_count=$((eapol_count + 1))
+            iface=${line%% *}
+            rest=${line#* }
+            src=${rest%% *}
+            DETECT_RG_IF=$iface
+            DETECT_RG_ETHER_ADDR=$src
+        done < "$work/sources"
+        if [ "$eapol_count" -eq 1 ]; then
+            rg_count=1
+        elif [ "$eapol_count" -eq 0 ]; then
+            printf '%s detect: no EAPOL frames seen. candidates:\n' "$(getTimestamp)"
+            for iface in $candidates; do
+                printf '  %s\n' "$iface"
+            done
+            die "detect failed: zero ports saw EAPOL"
+        else
+            die "detect failed: multiple EAPOL ports and no unique RG EAPOL-Start"
+        fi
     fi
-    if [ "$hit_count" -gt 1 ]; then
-        printf '%s detect: more than one port saw EAPOL:%s\n' "$(getTimestamp)" "$hits"
-        rm -rf "$work"
-        trap - EXIT
+    if [ "$rg_count" -gt 1 ]; then
         die "detect failed: multiple EAPOL ports"
     fi
 
     DETECT_RG_HWADDR=$(iface_ether "$DETECT_RG_IF")
     if [ -z "$DETECT_RG_HWADDR" ] || ! is_mac "$DETECT_RG_HWADDR"; then
-        rm -rf "$work"
-        trap - EXIT
         die "detect failed: RG NIC has no usable MAC"
     fi
 
-    remain=
-    remain_count=0
-    for iface in $candidates; do
-        if [ "$iface" != "$DETECT_RG_IF" ]; then
-            remain="$remain $iface"
-            remain_count=$((remain_count + 1))
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ -n "$line" ] || continue
+        iface=${line%% *}
+        rest=${line#* }
+        src=${rest%% *}
+        if [ "$iface" != "$DETECT_RG_IF" ] &&
+            [ "$src" != "$(tolower_mac "$DETECT_RG_ETHER_ADDR")" ]; then
+            ont_count=$((ont_count + 1))
+            DETECT_ONT_IF=$iface
+            printf '%s detect: positive ONT evidence on %s from a source other than the RG MAC\n' \
+                "$(getTimestamp)" "$iface"
         fi
-    done
-    if [ "$remain_count" -ne 1 ]; then
-        printf '%s detect: remaining ONT candidates:%s\n' "$(getTimestamp)" "$remain"
-        rm -rf "$work"
-        trap - EXIT
-        die "detect failed: expected exactly one remaining ONT candidate"
+    done < "$work/sources"
+
+    if [ "$ont_count" -gt 1 ]; then
+        die "detect failed: more than one port had positive ONT evidence"
     fi
-    DETECT_ONT_IF=
-    for iface in $remain; do
-        DETECT_ONT_IF=$iface
-    done
-    if [ -z "$DETECT_ONT_IF" ]; then
-        die "detect failed: expected exactly one remaining ONT candidate"
+    if [ "$ont_count" -eq 1 ]; then
+        DETECT_ONT_POSITIVE=1
+    else
+        remain=
+        remain_count=0
+        for iface in $candidates; do
+            if [ "$iface" != "$DETECT_RG_IF" ]; then
+                remain="$remain $iface"
+                remain_count=$((remain_count + 1))
+            fi
+        done
+        if [ "$DETECT_ALLOW_LEFTOVER" -ne 1 ]; then
+            printf '%s detect: remaining ONT candidates:%s\n' "$(getTimestamp)" "$remain"
+            die "detect failed: ONT was not positively identified"
+        fi
+        if [ "$remain_count" -ne 1 ]; then
+            printf '%s detect: remaining ONT candidates:%s\n' "$(getTimestamp)" "$remain"
+            die "detect failed: expected exactly one remaining ONT candidate"
+        fi
+        for iface in $remain; do
+            DETECT_ONT_IF=$iface
+        done
+        DETECT_USED_LEFTOVER=1
+        printf '%s WARNING: ONT was not positively identified; using the only leftover candidate %s\n' \
+            "$(getTimestamp)" "$DETECT_ONT_IF"
     fi
+
     DETECT_ONT_HWADDR=$(iface_ether "$DETECT_ONT_IF")
     if [ -z "$DETECT_ONT_HWADDR" ] || ! is_mac "$DETECT_ONT_HWADDR"; then
-        rm -rf "$work"
-        trap - EXIT
         die "detect failed: ONT NIC has no usable MAC"
     fi
     if [ "$(tolower_mac "$DETECT_ONT_HWADDR")" = "$(tolower_mac "$DETECT_RG_HWADDR")" ]; then
-        rm -rf "$work"
-        trap - EXIT
         die "detect failed: ONT and RG resolved to the same MAC"
     fi
 
-    rm -rf "$work"
-    trap - EXIT
+    cleanup_detect_runtime
 }
 
 show_detect_result() {
@@ -876,10 +1058,15 @@ show_detect_result() {
 }
 
 confirm_detect() {
-    if [ "$CONFIRM" -eq 1 ]; then
+    if [ "$CONFIRM" -eq 1 ] && [ "$DETECT_USED_LEFTOVER" -ne 1 ]; then
         return 0
     fi
-    printf 'Write these values to %s? [y/N] ' "$CONF"
+    if [ "$DETECT_USED_LEFTOVER" -eq 1 ]; then
+        printf 'WARNING: the ONT port was not positively identified. The leftover candidate may be a LAN-side port.\n'
+        printf 'Confirm leftover ONT candidate %s? [y/N] ' "$DETECT_ONT_IF"
+    else
+        printf 'Write these values to %s? [y/N] ' "$CONF"
+    fi
     if ! IFS= read -r answer; then
         die "detect cancelled; config not written"
     fi
@@ -890,15 +1077,24 @@ confirm_detect() {
 }
 
 write_detected_config() {
+    conf_dir=$(dirname "$CONF")
     bak=${CONF}.bak
+    refuse_symlink "$CONF"
+    refuse_symlink "$bak"
     if [ -f "$CONF" ]; then
-        if ! cp "$CONF" "$bak"; then
-            die "could not back up $CONF to $bak"
+        bak_tmp=$(mktemp "$conf_dir/pfatt.conf.bak.XXXXXXXX") || die "could not create backup temp file"
+        refuse_symlink "$bak_tmp"
+        if ! cp "$CONF" "$bak_tmp"; then
+            rm -f "$bak_tmp"
+            die "could not back up $CONF"
         fi
-        chmod 600 "$bak" || true
+        chmod 600 "$bak_tmp"
+        mv "$bak_tmp" "$bak"
+        chmod 600 "$bak"
         printf '%s detect: backed up existing config to %s\n' "$(getTimestamp)" "$bak"
     fi
-    tmp=${CONF}.tmp
+    tmp=$(mktemp "$conf_dir/pfatt.conf.tmp.XXXXXXXX") || die "could not create config temp file"
+    refuse_symlink "$tmp"
     umask 077
     cat > "$tmp" <<EOF
 # Generated by pfatt.sh --detect. Placeholders are replaced with learned values.
@@ -915,10 +1111,17 @@ EOF
 
 run_detect() {
     interactive=$1
+    if [ "$interactive" -eq 1 ]; then
+        DETECT_ALLOW_LEFTOVER=1
+    else
+        DETECT_ALLOW_LEFTOVER=0
+    fi
     detect_roles
     show_detect_result
     if [ "$interactive" -eq 1 ]; then
         confirm_detect
+    elif [ "$DETECT_ONT_POSITIVE" -ne 1 ] || [ "$DETECT_USED_LEFTOVER" -eq 1 ]; then
+        die "unattended detect requires a positively identified ONT; config not rewritten"
     fi
     write_detected_config
 }
@@ -961,6 +1164,16 @@ boot_detect_reason() {
         return 1
     fi
     bring_up_saved_ports "$ont_port" "$rg_port"
+    if ! iface_has_carrier "$ont_port"; then
+        printf '%s saved ONT port %s has no carrier; waiting up to %s seconds for link\n' \
+            "$(getTimestamp)" "$ont_port" "$LINK_WAIT"
+        wait_for_carrier "$ont_port" "$LINK_WAIT" || true
+    fi
+    if ! iface_has_carrier "$rg_port"; then
+        printf '%s saved RG port %s has no carrier; waiting up to %s seconds for link\n' \
+            "$(getTimestamp)" "$rg_port" "$LINK_WAIT"
+        wait_for_carrier "$rg_port" "$LINK_WAIT" || true
+    fi
     if ! iface_has_carrier "$ont_port"; then
         DETECT_REASON="saved ONT port has no carrier"
         return 0
@@ -1019,6 +1232,13 @@ parse_args() {
                 CARRIER_TIMEOUT=$2
                 shift
                 ;;
+            --link-wait)
+                if [ $# -lt 2 ]; then
+                    die "--link-wait requires a value"
+                fi
+                LINK_WAIT=$2
+                shift
+                ;;
             --yes)
                 CONFIRM=1
                 ;;
@@ -1049,9 +1269,16 @@ parse_args() {
     if [ "$CARRIER_TIMEOUT" -lt 1 ]; then
         die "--carrier-timeout must be a positive integer"
     fi
+    case $LINK_WAIT in
+        ''|*[!0-9]*) die "--link-wait must be a positive integer" ;;
+    esac
+    if [ "$LINK_WAIT" -lt 1 ]; then
+        die "--link-wait must be a positive integer"
+    fi
 }
 
 parse_args "$@"
+validate_log_path
 
 if [ "$MODE" = status ]; then
     show_status
@@ -1069,6 +1296,7 @@ fi
 
 if [ "$MODE" = setup ]; then
     if boot_detect_reason; then
+        ensure_log_file
         printf '%s auto-detect: %s\n' "$(getTimestamp)" "$DETECT_REASON" >> "$LOG"
         # Keep set -e active: wrapping this in `if` would ignore detect failures.
         { run_detect 0; } >> "$LOG" 2>&1
@@ -1092,9 +1320,11 @@ case $MODE in
             die "--reset requires --yes"
         fi
         # Keep set -e active: wrapping this in `if` would ignore failures.
+        ensure_log_file
         { reset_graph; } >> "$LOG" 2>&1
         ;;
     setup)
+        ensure_log_file
         # Keep set -e active: wrapping this in `if` would ignore preflight failure.
         { setup; } >> "$LOG" 2>&1
         ;;

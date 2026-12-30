@@ -3,7 +3,10 @@ set -eu
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 dir=$(mktemp -d /tmp/pfatt-preflight.XXXXXXXX)
-trap 'rm -rf "$dir"' 0
+logdir=/var/log/pfatt-tests
+mkdir -p "$logdir"
+logfile=$logdir/$(basename "$dir").log
+trap 'rm -rf "$dir" "$logfile"' 0
 
 ont_mac=02:00:00:00:00:01
 rg_mac=02:00:00:00:00:02
@@ -95,7 +98,7 @@ cat > "$dir/pfatt.conf" <<EOF
 ONT_HWADDR=$ont_mac
 RG_HWADDR=$rg_mac
 RG_ETHER_ADDR=$gw_mac
-LOG=$dir/pfatt.log
+LOG=$logfile
 EOF
 
 sed -e "s|/usr/sbin/ngctl|$dir/ngctl|g" \
@@ -104,13 +107,14 @@ sed -e "s|/usr/sbin/ngctl|$dir/ngctl|g" \
     -e "s|/usr/sbin/tcpdump|$dir/tcpdump|g" \
     -e "s|^CONF=/conf/pfatt.conf|CONF=$dir/pfatt.conf|" \
     -e "s|^CONFIG_XML=/conf/config.xml|CONFIG_XML=$dir/config.xml|" \
-    -e "s|^LOG=/var/log/pfatt.log|LOG=$dir/pfatt.log|" \
+    -e "s|^LOG=/var/log/pfatt.log|LOG=$logfile|" \
     -e "s|^CARRIER_TIMEOUT=10|CARRIER_TIMEOUT=1|" \
+    -e "s|^LINK_WAIT=60|LINK_WAIT=1|" \
     "$root/bin/pfatt.sh" > "$dir/pfatt.sh"
 
 for scenario in conflict partial busy wrongtype failed malformed truncated; do
     : > "$dir/trace"
-    : > "$dir/pfatt.log"
+    : > "$logfile"
     if SCENARIO=$scenario TRACE=$dir/trace sh "$dir/pfatt.sh" > "$dir/output" 2>&1; then
         printf 'FAIL: %s unexpectedly succeeded\n' "$scenario" >&2
         exit 1
@@ -125,10 +129,10 @@ for scenario in conflict partial busy wrongtype failed malformed truncated; do
         printf 'FAIL: %s did not inspect netgraph\n' "$scenario" >&2
         exit 1
     fi
-    if ! grep -q 'no network changes made' "$dir/pfatt.log"; then
+    if ! grep -q 'no network changes made' "$logfile"; then
         printf 'FAIL: %s did not report the failure to the log\n' "$scenario" >&2
         cat "$dir/output" >&2
-        cat "$dir/pfatt.log" >&2
+        cat "$logfile" >&2
         exit 1
     fi
     printf 'PASS: %s stops before changes\n' "$scenario"
@@ -142,7 +146,7 @@ for scenario in clean absent; do
         printf 'FAIL: %s setup did not proceed\n' "$scenario" >&2
         cat "$dir/trace" >&2
         cat "$dir/output" >&2
-        cat "$dir/pfatt.log" >&2
+        cat "$logfile" >&2
         exit 1
     fi
     printf 'PASS: %s setup proceeds\n' "$scenario"
