@@ -561,6 +561,19 @@ grep -q 'parsed zero assigned interfaces' "$dir/output" ||
 test ! -f "$dir/pfatt.conf" || fail 'empty parse wrote a config'
 pass 'detect refuses an empty assigned-interface parse'
 
+# Empty XML parse must refuse even when ifconfig shows a live bridge member.
+write_xml '<interfaces></interfaces>'
+rm -f "$dir/pfatt.conf"
+IFCONFIG_SCENARIO=bridge
+TCPDUMP_SCENARIO=bridge
+if run_script --detect --yes --detect-timeout 2; then
+    fail 'empty parse with live bridge member unexpectedly succeeded'
+fi
+grep -q 'parsed zero assigned interfaces' "$dir/output" ||
+    fail 'empty parse with live bridge member was not refused'
+test ! -f "$dir/pfatt.conf" || fail 'empty parse with live bridge member wrote a config'
+pass 'detect refuses an empty XML parse even with a live bridge member'
+
 # Restore a normal assigned LAN for later cases.
 write_xml '<interfaces><lan><if>lan0</if></lan></interfaces>'
 
@@ -653,3 +666,20 @@ done
 pass 'signal trap cleanup kills tcpdump listeners'
 TCPDUMP_SCENARIO=success
 IFCONFIG_SCENARIO=success
+
+# The log must exist with mode 600 before detect writes the bring-up message.
+rm -f "$logfile" "$dir/pfatt.conf" "$dir/pfatt.conf.bak"
+write_xml '<interfaces><lan><if>lan0</if></lan></interfaces>'
+IFCONFIG_SCENARIO=admin-down
+TCPDUMP_SCENARIO=admin-down
+rm -f "$dir/state"/up.*
+if ! run_script --detect --yes --detect-timeout 2; then
+    fail 'log mode before bring-up'
+fi
+test -f "$logfile" || fail 'detect did not create the log'
+find "$logfile" -perm 600 | grep -q . || fail 'log mode is not 600'
+grep -q 'bringing up unassigned port' "$logfile" ||
+    fail 'bring-up message was not written to the secured log'
+pass 'detect creates the log mode 600 before the first bring-up write'
+IFCONFIG_SCENARIO=success
+TCPDUMP_SCENARIO=success

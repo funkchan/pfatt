@@ -355,6 +355,7 @@ bring_up_unassigned_port() {
     if iface_is_assigned "$iface" "$assigned_list"; then
         return 0
     fi
+    ensure_log_file
     printf '%s bringing up unassigned port %s before carrier check\n' "$(getTimestamp)" "$iface"
     printf '%s bringing up unassigned port %s before carrier check\n' "$(getTimestamp)" "$iface" >> "$LOG"
     /sbin/ifconfig "$iface" up
@@ -768,11 +769,12 @@ live_member_interfaces() {
 
 assigned_interfaces() {
     xml=$(xml_assigned_interfaces) || exit 1
-    live=$(live_member_interfaces)
-    assigned=$(printf '%s\n%s\n' "$xml" "$live" | awk 'NF && !seen[$0]++')
-    if [ -z "$assigned" ]; then
+    xml=$(printf '%s\n' "$xml" | awk 'NF && !seen[$0]++')
+    if [ -z "$xml" ]; then
         die "parsed zero assigned interfaces from $CONFIG_XML; refusing to detect"
     fi
+    live=$(live_member_interfaces)
+    assigned=$(printf '%s\n%s\n' "$xml" "$live" | awk 'NF && !seen[$0]++')
     printf '%s\n' "$assigned"
 }
 
@@ -1286,6 +1288,7 @@ if [ "$MODE" = status ]; then
 fi
 
 if [ "$MODE" = detect ]; then
+    ensure_log_file
     if [ "$CONFIRM" -eq 1 ]; then
         run_detect 0
     else

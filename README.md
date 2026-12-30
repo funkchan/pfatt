@@ -106,6 +106,8 @@ This `bin/pfatt.sh` path is written for pfSense 2.6.0 (FreeBSD 12.3) with an AT&
 
     **Moving ports / cables:** move the cables and reboot, which re-detects from the no-carrier trigger, or run `/root/bin/pfatt.sh --reset --yes` and then `/root/bin/pfatt.sh --detect`. After a successful detect, reboot or run the script again so netgraph is built from the new MACs.
 
+    Any unassigned port cabled to an 802.1X-enabled LAN could be mistaken for the ONT, so leave spare ports unplugged during detection.
+
     Useful checks, from console or SSH:
     ```
     /root/bin/pfatt.sh --dry-run
