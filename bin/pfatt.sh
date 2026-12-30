@@ -1,6 +1,7 @@
 #!/bin/sh
 # pfSense + AT&T residential gateway bypass (BGW210 tested).
-# Netgraph topology is unchanged from the historical pfatt.sh sequence.
+# Historical netgraph topology, plus an optional ng_bpf EAPOL-Logoff filter
+# on the RG->ONT eapout path.
 set -eu
 
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
@@ -27,6 +28,16 @@ ONT_IF=
 RG_IF=
 ONT_IF_OVERRIDE=
 RG_IF_OVERRIDE=
+IGNORE_LOGOFF=1
+EAPLOGOFF_NODE=eaplogoff
+EAPLOGOFF_LAN_HOOK=lan
+EAPLOGOFF_WAN_HOOK=wan
+# Match untagged EAPOL-Logoff: ether[12:2]==0x888e and ether[15]==2.
+# A match is dropped; every non-match, including a short frame, is forwarded.
+# Return 65535 so ng_bpf does not truncate a matched frame before dropping it.
+EAPLOGOFF_LAN_PROG='setprogram { thisHook="lan" ifMatch="" ifNotMatch="wan" bpf_prog_len=6 bpf_prog=[ { code=40 jt=0 jf=0 k=12 } { code=21 jt=0 jf=2 k=34958 } { code=48 jt=0 jf=0 k=15 } { code=21 jt=1 jf=0 k=2 } { code=6 jt=0 jf=0 k=0 } { code=6 jt=0 jf=0 k=65535 } ] }'
+# Pass every frame from the ONT toward the RG, without truncation.
+EAPLOGOFF_WAN_PROG='setprogram { thisHook="wan" ifMatch="lan" ifNotMatch="" bpf_prog_len=1 bpf_prog=[ { code=6 jt=0 jf=0 k=65535 } ] }'
 DETECT_ONT_IF=
 DETECT_RG_IF=
 DETECT_ONT_HWADDR=
@@ -188,9 +199,11 @@ load_config() {
     RG_ETHER_ADDR=
     ONT_IF_OVERRIDE=
     RG_IF_OVERRIDE=
+    IGNORE_LOGOFF=1
     seen_ont_hwaddr=0
     seen_rg_hwaddr=0
     seen_rg_ether=0
+    seen_ignore_logoff=0
     cr=$(printf '\r')
 
     while IFS= read -r line || [ -n "$line" ]; do
@@ -250,6 +263,13 @@ load_config() {
                 RG_IF_OVERRIDE=$value
                 ;;
             LOG) LOG=$value ;;
+            IGNORE_LOGOFF)
+                if [ "$seen_ignore_logoff" -eq 1 ]; then
+                    die "duplicate config key in $CONF: IGNORE_LOGOFF"
+                fi
+                IGNORE_LOGOFF=$value
+                seen_ignore_logoff=1
+                ;;
             *) die "unknown config key in $CONF: $key" ;;
         esac
     done < "$CONF"
@@ -284,6 +304,10 @@ load_config() {
     if [ -z "$LOG" ]; then
         die "LOG must not be empty"
     fi
+    case $IGNORE_LOGOFF in
+        0|1) ;;
+        *) die "IGNORE_LOGOFF must be 0 or 1" ;;
+    esac
     validate_log_path
 }
 
@@ -461,7 +485,8 @@ preflight() {
         {
             seen++
             if ($2 == "o2m" || $2 == "vlan0" || $2 == "ngeth0" ||
-                $2 == "waneapfilter" || $2 == "laneapfilter") {
+                $2 == "waneapfilter" || $2 == "laneapfilter" ||
+                $2 == "eaplogoff") {
                 print "Conflicting netgraph node: " $2
                 conflict = 1
             }
@@ -529,6 +554,124 @@ run() {
     "$@"
 }
 
+ng_bpf_loaded() {
+    /sbin/kldstat -q -m ng_bpf >/dev/null 2>&1
+}
+
+ensure_ng_bpf() {
+    if [ "$IGNORE_LOGOFF" != 1 ]; then
+        return 0
+    fi
+    if [ ! -x /sbin/kldstat ]; then
+        die "kldstat is not available; cannot check for the ng_bpf kernel module"
+    fi
+    if ng_bpf_loaded; then
+        printf '%s ng_bpf already loaded\n' "$(getTimestamp)"
+        return 0
+    fi
+    printf '%s loading ng_bpf kernel module... ' "$(getTimestamp)"
+    if [ "$MODE" = dry-run ]; then
+        printf '\n'
+        print_cmd /sbin/kldload ng_bpf
+        return 0
+    fi
+    if [ ! -x /sbin/kldload ]; then
+        printf 'FAILED!\n'
+        die "kldload is not available; cannot load ng_bpf"
+    fi
+    if ! /sbin/kldload ng_bpf; then
+        printf 'FAILED!\n'
+        die "failed to load ng_bpf; the EAPOL-Logoff filter requires this kernel module"
+    fi
+    if ! ng_bpf_loaded; then
+        printf 'FAILED!\n'
+        die "ng_bpf did not appear after kldload"
+    fi
+    printf 'OK!\n'
+}
+
+connect_eap_bridge() {
+    if [ "$IGNORE_LOGOFF" = 1 ]; then
+        printf '%s   inserting %s bpf between etf nodes... ' "$(getTimestamp)" "$EAPLOGOFF_NODE"
+        run /usr/sbin/ngctl mkpeer laneapfilter: bpf eapout "$EAPLOGOFF_LAN_HOOK"
+        run /usr/sbin/ngctl name "laneapfilter:eapout" "$EAPLOGOFF_NODE"
+        run /usr/sbin/ngctl connect "${EAPLOGOFF_NODE}:" waneapfilter: "$EAPLOGOFF_WAN_HOOK" eapout
+        printf 'OK!\n'
+
+        printf '%s   programming %s EAPOL-Logoff hooks... ' "$(getTimestamp)" "$EAPLOGOFF_NODE"
+        # Both hooks exist before setprogram so match/nomatch resolve to live peers.
+        run /usr/sbin/ngctl msg "${EAPLOGOFF_NODE}:" "$EAPLOGOFF_LAN_PROG"
+        run /usr/sbin/ngctl msg "${EAPLOGOFF_NODE}:" "$EAPLOGOFF_WAN_PROG"
+        printf 'OK!\n'
+        return 0
+    fi
+
+    printf '%s   bridging etf for %s <-> %s... ' "$(getTimestamp)" "$ONT_IF" "$RG_IF"
+    run /usr/sbin/ngctl connect waneapfilter: laneapfilter: eapout eapout
+    printf 'OK!\n'
+}
+
+stat_field() {
+    text=$1
+    field=$2
+    printf '%s\n' "$text" | awk -v field="$field" '
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ ("^" field "=")) {
+                    sub("^" field "=", "", $i)
+                    print $i
+                    exit
+                }
+            }
+        }
+    '
+}
+
+show_eaplogoff_status() {
+    printf '\n=== eaplogoff hooks ===\n'
+    if ! /usr/sbin/ngctl show "${EAPLOGOFF_NODE}:"; then
+        printf 'eaplogoff: not present (IGNORE_LOGOFF inactive or graph down)\n'
+        return 0
+    fi
+
+    printf '\n=== eaplogoff stats ===\n'
+    if ! lan_stats=$(/usr/sbin/ngctl msg "${EAPLOGOFF_NODE}:" "getstats \"${EAPLOGOFF_LAN_HOOK}\""); then
+        printf 'eaplogoff lan stats: unavailable\n'
+        lan_stats=
+    else
+        printf '%s\n' "$lan_stats"
+    fi
+    if ! wan_stats=$(/usr/sbin/ngctl msg "${EAPLOGOFF_NODE}:" "getstats \"${EAPLOGOFF_WAN_HOOK}\""); then
+        printf 'eaplogoff wan stats: unavailable\n'
+        wan_stats=
+    else
+        printf '%s\n' "$wan_stats"
+    fi
+
+    lan_recv=$(stat_field "$lan_stats" recvFrames)
+    lan_match=$(stat_field "$lan_stats" recvMatchFrames)
+    wan_recv=$(stat_field "$wan_stats" recvFrames)
+    wan_xmit=$(stat_field "$lan_stats" xmitFrames)
+    printf 'EAPOL-Logoff filter: active\n'
+    if [ -n "$lan_match" ]; then
+        printf 'dropped EAPOL-Logoff: %s\n' "$lan_match"
+    else
+        printf 'dropped EAPOL-Logoff: unavailable\n'
+    fi
+    if [ -n "$lan_recv" ] && [ -n "$lan_match" ]; then
+        printf 'passed RG->ONT: %s\n' "$((lan_recv - lan_match))"
+    else
+        printf 'passed RG->ONT: unavailable\n'
+    fi
+    if [ -n "$wan_recv" ]; then
+        printf 'passed ONT->RG: %s\n' "$wan_recv"
+    elif [ -n "$wan_xmit" ]; then
+        printf 'passed ONT->RG: %s\n' "$wan_xmit"
+    else
+        printf 'passed ONT->RG: unavailable\n'
+    fi
+}
+
 apply_ont_flags() {
     report=$(iface_report "$ONT_IF") || die "cannot inspect capabilities on $ONT_IF"
     applied=promisc
@@ -568,8 +711,10 @@ setup() {
     printf '%s    ONT_HWADDR: %s\n' "$(getTimestamp)" "$ONT_HWADDR"
     printf '%s     RG_HWADDR: %s\n' "$(getTimestamp)" "$RG_HWADDR"
     printf '%s RG_ETHER_ADDR: %s\n' "$(getTimestamp)" "$RG_ETHER_ADDR"
+    printf '%s IGNORE_LOGOFF: %s\n' "$(getTimestamp)" "$IGNORE_LOGOFF"
 
     preflight
+    ensure_ng_bpf
 
     apply_ont_flags
     apply_rg_flags
@@ -607,9 +752,7 @@ setup() {
     run /usr/sbin/ngctl connect laneapfilter: "${RG_IF}:" nomatch upper
     printf 'OK!\n'
 
-    printf '%s   bridging etf for %s <-> %s... ' "$(getTimestamp)" "$ONT_IF" "$RG_IF"
-    run /usr/sbin/ngctl connect waneapfilter: laneapfilter: eapout eapout
-    printf 'OK!\n'
+    connect_eap_bridge
 
     printf '%s   defining filters for EAP traffic... ' "$(getTimestamp)"
     run /usr/sbin/ngctl msg waneapfilter: 'setfilter { matchhook="eapout" ethertype=0x888e }'
@@ -656,6 +799,7 @@ show_status() {
     /usr/sbin/ngctl show waneapfilter: || printf 'waneapfilter: not present\n'
     printf '\n=== laneapfilter hooks ===\n'
     /usr/sbin/ngctl show laneapfilter: || printf 'laneapfilter: not present\n'
+    show_eaplogoff_status
     printf '\n=== ngeth0 ===\n'
     /sbin/ifconfig ngeth0 || printf 'ngeth0: not present\n'
 }
@@ -679,7 +823,8 @@ reset_graph() {
         die "--reset requires --yes"
     fi
 
-    # Same order as the historical reset block.
+    # Same order as the historical reset block, with the Logoff filter first.
+    shutdown_node "$EAPLOGOFF_NODE"
     shutdown_node waneapfilter
     shutdown_node laneapfilter
     shutdown_node "$ONT_IF"
@@ -695,7 +840,8 @@ pfatt_nodes_present() {
     fi
     printf '%s\n' "$nodes" | awk '
         $1 == "Name:" && ($2 == "o2m" || $2 == "vlan0" || $2 == "ngeth0" ||
-            $2 == "waneapfilter" || $2 == "laneapfilter") { found = 1 }
+            $2 == "waneapfilter" || $2 == "laneapfilter" ||
+            $2 == "eaplogoff") { found = 1 }
         END { exit found ? 0 : 1 }
     '
 }
@@ -1078,11 +1224,40 @@ confirm_detect() {
     esac
 }
 
+saved_ignore_logoff() {
+    if [ ! -f "$CONF" ]; then
+        printf '1\n'
+        return 0
+    fi
+    awk '
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            sub(/^[[:space:]]+/, "", line)
+            if (line ~ /^IGNORE_LOGOFF=/) {
+                value = line
+                sub(/^IGNORE_LOGOFF=/, "", value)
+                sub(/[[:space:]]+$/, "", value)
+                gsub(/^["'\'']|["'\'']$/, "", value)
+                print value
+                found = 1
+                exit
+            }
+        }
+        END { if (!found) print "1" }
+    ' "$CONF"
+}
+
 write_detected_config() {
     conf_dir=$(dirname "$CONF")
     bak=${CONF}.bak
     refuse_symlink "$CONF"
     refuse_symlink "$bak"
+    preserved_ignore_logoff=$(saved_ignore_logoff)
+    case $preserved_ignore_logoff in
+        0|1) ;;
+        *) preserved_ignore_logoff=1 ;;
+    esac
     if [ -f "$CONF" ]; then
         bak_tmp=$(mktemp "$conf_dir/pfatt.conf.bak.XXXXXXXX") || die "could not create backup temp file"
         refuse_symlink "$bak_tmp"
@@ -1103,6 +1278,7 @@ write_detected_config() {
 ONT_HWADDR=$DETECT_ONT_HWADDR
 RG_HWADDR=$DETECT_RG_HWADDR
 RG_ETHER_ADDR=$DETECT_RG_ETHER_ADDR
+IGNORE_LOGOFF=$preserved_ignore_logoff
 LOG=$LOG
 EOF
     chmod 600 "$tmp"

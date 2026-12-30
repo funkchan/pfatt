@@ -46,6 +46,7 @@ With netgraph, our procedure looks like this (at a high level):
 1. The Residential Gateway initiates a 802.1/X EAPOL-START.
 1. The packet then is bridged through netgraph to the ONT interface.
 1. If the packet matches an 802.1/X type (which is does), it is passed to the ONT interface. If it does not, the packet is discarded. This prevents our Residential Gateway from initiating DHCP. We want pfSense to handle that.
+1. By default, `pfatt.sh` inserts an `ng_bpf` node named `eaplogoff` on that EAP path. In the RG to ONT direction it drops EAPOL-Logoff frames (802.1X packet type 2) and forwards every other EAP frame, including EAPOL-Start. In the ONT to RG direction it forwards every frame. A BGW210 reboot or link bounce therefore does not send Logoff through to AT&T, while Start still triggers re-authentication. This is the same idea as `eap_proxy --ignore-logoff`.
 1. The ONT should then see and respond to the EAPOL-START, which is passed back through our netgraph back to the residential gateway. At this point, the 802.1/X authentication should be complete.
 1. netgraph has also created an interface for us called `ngeth0`. This interface is connected to `ng_vlan` which is configured to tag all traffic as VLAN0 before sending it on to the ONT interface.
 1. pfSense can then be configured to use `ngeth0` as the WAN interface.
@@ -95,6 +96,8 @@ This `bin/pfatt.sh` path is written for pfSense 2.6.0 (FreeBSD 12.3) with an AT&
     RG_ETHER_ADDR=xx:xx:xx:xx:xx:xx  # MAC address of the residential gateway
     ```
     Optional `ONT_IF` / `RG_IF` values pin an interface name. An explicit name wins over the MAC lookup. Leave them unset unless you need to override discovery.
+
+    `IGNORE_LOGOFF` defaults to `1` when the key is omitted. With the default, `pfatt.sh` loads `ng_bpf` if needed and drops EAPOL-Logoff frames sent by the residential gateway toward the ONT. The downside is that a Logoff from the RG never reaches AT&T. That is acceptable here because the BGW still sends EAPOL-Start, and Start plus the rest of the EAP exchange continue to pass so the gateway can re-authenticate. Set `IGNORE_LOGOFF=0` in `/conf/pfatt.conf` to restore the historical direct `eapout` bridge, then rebuild netgraph (`--reset --yes`, then run `pfatt.sh` again, or reboot). `--detect` preserves an existing `IGNORE_LOGOFF` value when it rewrites the config.
 
     You can also learn the three MAC values with `--detect`. The BGW210 sends EAPOL-Start frames while it is unauthenticated, so run detect before netgraph is built, or after `--reset --yes`. Before judging carrier, detect brings each physical unassigned port up and waits up to 10 seconds for `status: active` (`--carrier-timeout`). It ignores virtual interfaces, ports that still have no carrier, ports that already have an IPv4 address or a global/ULA IPv6 address, NICs assigned in `/conf/config.xml`, bridge and lagg members, and VLAN/QinQ/PPP parents. Link-local IPv6 (`fe80::/10`) does not exclude a port. Detect refuses to run if `config.xml` is missing or the assigned-interface parse is empty. It listens for up to 90 seconds by default (`--detect-timeout`). The RG is identified by EAPOL; the ONT is positively identified when another port receives EAPOL from a source other than the RG MAC. If that ONT evidence is missing, interactive `--detect` may use the single leftover candidate only after a warning and confirmation. On success it shows the chosen interfaces and asks `y/N` before writing `/conf/pfatt.conf` (mode 600) and backing up any existing file to `/conf/pfatt.conf.bak`. `--detect --yes` skips the write prompt, but not the leftover-candidate confirmation.
     ```
@@ -238,6 +241,14 @@ These packets come every so often. I think the RG does some backoff / delay if d
 
 If your netgraph is setup correctly, the EAP start packet from the `$RG_IF` will be bridged onto your `$ONT_IF` interface. Then you should see some more EAP packets from the `$ONT_IF` interface and `$RG_IF` interface as they negotiate 802.1/X EAP authentication.
 
+To confirm the Logoff filter, run `/root/bin/pfatt.sh --status`. When `IGNORE_LOGOFF=1` and the graph is up, status shows the `eaplogoff` hooks plus dropped-Logoff and passed counters from `ng_bpf` `getstats`. Watch EAP on the RG NIC with:
+
+```
+tcpdump -veni $RG_IF ether proto 0x888e
+```
+
+After a BGW reboot or link bounce you should still see EAPOL-Logoff and EAPOL-Start on `$RG_IF`. With the filter active, that Logoff should not appear on `$ONT_IF`, while Start and later EAP packets should. The dropped-Logoff counter in `--status` should increase. The filter matches untagged EAPOL only: the packet type is read at offset 15. VLAN-tagged EAPOL would not match the `ng_etf` `0x888e` rule at offset 12, so it would not enter this EAP bridge.
+
 Once that completes, watch `$ONT_IF` and `ngeth0` for DHCP traffic.
 ```
 tcpdump -ei $ONT_IF port 67 or port 68
@@ -277,11 +288,12 @@ Try these commands to inspect whether netgraph is configured properly.
     - ng_one2many
     - ng_vlan
     - ng_etf
+    - ng_bpf (required when `IGNORE_LOGOFF=1`, the default)
 
 2. Issue `ngctl list` to list netgraph nodes. Inspect `pfatt.sh` to verify the netgraph output matches the configuration in the script. It should look similar to this:
 ```
 $ ngctl list
-There are 9 total nodes:
+There are 10 total nodes:
   Name: o2m             Type: one2many        ID: 000000a0   Num hooks: 3
   Name: vlan0           Type: vlan            ID: 000000a3   Num hooks: 2
   Name: ngeth0          Type: eiface          ID: 000000a6   Num hooks: 1
@@ -289,6 +301,7 @@ There are 9 total nodes:
   Name: ngctl28740      Type: socket          ID: 000000ca   Num hooks: 0
   Name: waneapfilter    Type: etf             ID: 000000aa   Num hooks: 2
   Name: laneapfilter    Type: etf             ID: 000000ae   Num hooks: 3
+  Name: eaplogoff       Type: bpf             ID: 000000b0   Num hooks: 2
   Name: bce0            Type: ether           ID: 0000006e   Num hooks: 1
   Name: ue0             Type: ether           ID: 00000016   Num hooks: 2
 ```
@@ -309,6 +322,7 @@ $ ngctl show ue0:
 **Warning:** These commands change networking and can interrupt connectivity. Do not run them for routine diagnostics; use console access and plan recovery first.
 
 ```shell
+/usr/sbin/ngctl shutdown eaplogoff:
 /usr/sbin/ngctl shutdown waneapfilter:
 /usr/sbin/ngctl shutdown laneapfilter:
 /usr/sbin/ngctl shutdown $ONT_IF:
@@ -365,7 +379,7 @@ See [U-VERSE_TV.md](U-VERSE_TV.md)
 
 # Tests
 
-Run the offline tests with `sh tests/test-gen-duid.sh`, `sh tests/test-pfatt-preflight.sh`, `sh tests/test-pfatt.sh`, and `sh tests/test-pfatt-detect.sh`. They use synthetic inputs and mock network commands; they do not exercise real netgraph, the monitor, or platform compatibility.
+Run the offline tests with `sh tests/test-gen-duid.sh`, `sh tests/test-pfatt-preflight.sh`, `sh tests/test-pfatt.sh`, and `sh tests/test-pfatt-detect.sh`. They use synthetic inputs and mock network commands; they do not exercise real netgraph, the monitor, or platform compatibility. The 5268AC monitor scripts still assume a direct `waneapfilter`/`laneapfilter` `eapout` bridge and are not used with the BGW210 `pfatt.sh` path.
 
 # References
 
