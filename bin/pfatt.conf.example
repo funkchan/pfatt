@@ -7,6 +7,11 @@
 #
 # Optional ONT_IF / RG_IF pin an interface name. An explicit name wins over
 # the MAC lookup, and the named interface must still carry the configured MAC.
+#
+# IGNORE_LOGOFF  1 (default) drops EAPOL-Logoff frames from the RG before they
+#                reach the ONT, so a BGW reboot or link bounce does not end the
+#                AT&T session. EAPOL-Start and the rest of the EAP exchange
+#                still pass. Set to 0 to restore the historical direct bridge.
 
 ONT_HWADDR=xx:xx:xx:xx:xx:xx
 RG_HWADDR=xx:xx:xx:xx:xx:xx
@@ -14,5 +19,7 @@ RG_ETHER_ADDR=xx:xx:xx:xx:xx:xx
 
 # ONT_IF=xx0
 # RG_IF=xx1
+
+IGNORE_LOGOFF=1
 
 LOG=/var/log/pfatt.log

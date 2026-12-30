@@ -29,7 +29,7 @@ case "$SCENARIO" in
         ;;
 esac
 case "$SCENARIO" in
-    conflict|partial) count=3 ;;
+    conflict|partial|logoff-conflict) count=3 ;;
     *) count=2 ;;
 esac
 echo "There are $count total nodes:"
@@ -41,6 +41,7 @@ case "$SCENARIO" in
 esac
 case "$SCENARIO" in
     conflict) echo '  Name: o2m Type: one2many ID: 00000003 Num hooks: 3' ;;
+    logoff-conflict) echo '  Name: eaplogoff Type: bpf ID: 00000003 Num hooks: 2' ;;
     partial) echo '  Name: vlan0 Type: vlan ID: 00000003 Num hooks: 1' ;;
 esac
 EOF
@@ -92,7 +93,17 @@ cat > "$dir/config.xml" <<'EOF'
   </lan>
 </interfaces>
 EOF
-chmod +x "$dir/ngctl" "$dir/php" "$dir/ifconfig" "$dir/tcpdump"
+cat > "$dir/kldstat" <<'EOF'
+#!/bin/sh
+echo "kldstat $*" >> "$TRACE"
+exit 0
+EOF
+cat > "$dir/kldload" <<'EOF'
+#!/bin/sh
+echo "kldload $*" >> "$TRACE"
+exit 0
+EOF
+chmod +x "$dir/ngctl" "$dir/php" "$dir/ifconfig" "$dir/tcpdump" "$dir/kldstat" "$dir/kldload"
 
 cat > "$dir/pfatt.conf" <<EOF
 ONT_HWADDR=$ont_mac
@@ -105,6 +116,8 @@ sed -e "s|/usr/sbin/ngctl|$dir/ngctl|g" \
     -e "s|/usr/local/bin/php|$dir/php|g" \
     -e "s|/sbin/ifconfig|$dir/ifconfig|g" \
     -e "s|/usr/sbin/tcpdump|$dir/tcpdump|g" \
+    -e "s|/sbin/kldstat|$dir/kldstat|g" \
+    -e "s|/sbin/kldload|$dir/kldload|g" \
     -e "s|^CONF=/conf/pfatt.conf|CONF=$dir/pfatt.conf|" \
     -e "s|^CONFIG_XML=/conf/config.xml|CONFIG_XML=$dir/config.xml|" \
     -e "s|^LOG=/var/log/pfatt.log|LOG=$logfile|" \
@@ -112,7 +125,7 @@ sed -e "s|/usr/sbin/ngctl|$dir/ngctl|g" \
     -e "s|^LINK_WAIT=60|LINK_WAIT=1|" \
     "$root/bin/pfatt.sh" > "$dir/pfatt.sh"
 
-for scenario in conflict partial busy wrongtype failed malformed truncated; do
+for scenario in conflict logoff-conflict partial busy wrongtype failed malformed truncated; do
     : > "$dir/trace"
     : > "$logfile"
     if SCENARIO=$scenario TRACE=$dir/trace sh "$dir/pfatt.sh" > "$dir/output" 2>&1; then

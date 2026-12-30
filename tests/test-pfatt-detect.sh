@@ -230,7 +230,7 @@ if [ "$1" = list ]; then
         echo 'There are 3 total nodes:'
         echo '  Name: ont0 Type: ether ID: 00000001 Num hooks: 0'
         echo '  Name: rg0 Type: ether ID: 00000002 Num hooks: 0'
-        echo '  Name: o2m Type: one2many ID: 00000003 Num hooks: 3'
+        echo '  Name: eaplogoff Type: bpf ID: 00000003 Num hooks: 2'
     else
         echo 'There are 2 total nodes:'
         echo '  Name: ont0 Type: ether ID: 00000001 Num hooks: 0'
@@ -244,7 +244,17 @@ cat > "$dir/php" <<'EOF'
 #!/bin/sh
 echo "php $*" >> "$TRACE"
 EOF
-chmod +x "$dir/ifconfig" "$dir/tcpdump" "$dir/ngctl" "$dir/php"
+cat > "$dir/kldstat" <<'EOF'
+#!/bin/sh
+echo "kldstat $*" >> "$TRACE"
+exit 0
+EOF
+cat > "$dir/kldload" <<'EOF'
+#!/bin/sh
+echo "kldload $*" >> "$TRACE"
+exit 0
+EOF
+chmod +x "$dir/ifconfig" "$dir/tcpdump" "$dir/ngctl" "$dir/php" "$dir/kldstat" "$dir/kldload"
 
 cat > "$dir/config.xml" <<'EOF'
 <pfsense>
@@ -263,6 +273,8 @@ sed -e "s|/usr/sbin/ngctl|$dir/ngctl|g" \
     -e "s|/usr/local/bin/php|$dir/php|g" \
     -e "s|/sbin/ifconfig|$dir/ifconfig|g" \
     -e "s|/usr/sbin/tcpdump|$dir/tcpdump|g" \
+    -e "s|/sbin/kldstat|$dir/kldstat|g" \
+    -e "s|/sbin/kldload|$dir/kldload|g" \
     -e "s|^CONF=/conf/pfatt.conf|CONF=$dir/pfatt.conf|" \
     -e "s|^CONFIG_XML=/conf/config.xml|CONFIG_XML=$dir/config.xml|" \
     -e "s|^LOG=/var/log/pfatt.log|LOG=$logfile|" \
@@ -329,6 +341,15 @@ pass 'addressed ports are excluded from detect'
 IFCONFIG_SCENARIO=success
 TCPDUMP_SCENARIO=success
 
+# Detect preserves IGNORE_LOGOFF=0 when rewriting the config.
+write_config
+printf 'IGNORE_LOGOFF=0\n' >> "$dir/pfatt.conf"
+if ! run_script --detect --yes --detect-timeout 2; then
+    fail 'detect preserve IGNORE_LOGOFF'
+fi
+grep -q 'IGNORE_LOGOFF=0' "$dir/pfatt.conf" || fail 'detect did not preserve IGNORE_LOGOFF=0'
+pass 'detect preserves IGNORE_LOGOFF when rewriting config'
+
 # Single RG plus one remaining ONT succeeds and writes a backup.
 write_config
 if ! run_script --detect --yes --detect-timeout 2; then
@@ -337,6 +358,7 @@ fi
 grep -q "ONT_HWADDR=$ont_mac" "$dir/pfatt.conf" || fail 'success did not write ONT_HWADDR'
 grep -q "RG_HWADDR=$rg_mac" "$dir/pfatt.conf" || fail 'success did not write RG_HWADDR'
 grep -q "RG_ETHER_ADDR=$gw_mac" "$dir/pfatt.conf" || fail 'success did not write RG_ETHER_ADDR'
+grep -q 'IGNORE_LOGOFF=1' "$dir/pfatt.conf" || fail 'success did not write default IGNORE_LOGOFF'
 test -f "$dir/pfatt.conf.bak" || fail 'backup was not written'
 find "$dir/pfatt.conf" -perm 600 | grep -q . || fail 'config mode is not 600'
 pass 'single RG plus ONT detect writes config and backup'
