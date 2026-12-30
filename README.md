@@ -78,21 +78,46 @@ If you only have two NICs, you can buy this cheap USB 100Mbps NIC [from Amazon](
 
 ## Install
 
-1. Edit the following configuration variables in `bin/pfatt.sh` as noted below. `$RG_ETHER_ADDR` should match the MAC address of your Residential Gateway. AT&T will only grant a DHCP lease to the MAC they assigned your device. In my environment, it's:
-    ```shell
-    ONT_IF='xx0' # NIC -> ONT / Outside
-    RG_IF='xx1'  # NIC -> Residential Gateway's ONT port
-    RG_ETHER_ADDR='xx:xx:xx:xx:xx:xx' # MAC address of Residential Gateway
-    ```
+This `bin/pfatt.sh` path is written for pfSense 2.6.0 (FreeBSD 12.3) with an AT&T BGW210 and a separate fiber ONT. The BGW210 is the tested gateway for this script.
 
-2. Copy `bin/pfatt.sh` to `/root/bin` (or any directory):
+1. Copy `bin/pfatt.sh` and `bin/pfatt.conf.example` to the firewall, then create the live config. `/conf/pfatt.conf` sits outside the script and survives pfSense upgrades:
     ```
     ssh root@pfsense mkdir /root/bin
-    scp bin/pfatt.sh root@pfsense:/root/bin/
+    scp bin/pfatt.sh bin/pfatt.conf.example root@pfsense:/root/bin/
     ssh root@pfsense chmod +x /root/bin/pfatt.sh
+    ssh root@pfsense cp /root/bin/pfatt.conf.example /conf/pfatt.conf
     ```
 
-    **NOTE:** If you have the 5268AC, you'll also need to install `pfatt-5268AC-startup.sh` and `pfatt-5268AC.sh`. The scripts monitor your connection and disable or enable the EAP bridging as needed. It's a hacky workaround, but it enables you to keep your 5268AC connected, avoid EAP-Logoffs and survive reboots. Consider changing the `PING_HOST` in `pfatt-5268AC.sh` to a reliable host. Then perform these additional steps to install:
+2. Set the MAC addresses in `/conf/pfatt.conf`. `$RG_ETHER_ADDR` must match the residential gateway; AT&T grants the DHCP lease to that MAC. Find each pfSense NIC MAC with `ifconfig <if> | grep ether`:
+    ```shell
+    ONT_HWADDR=xx:xx:xx:xx:xx:xx     # NIC connected to the ONT
+    RG_HWADDR=xx:xx:xx:xx:xx:xx      # NIC connected to the gateway ONT port
+    RG_ETHER_ADDR=xx:xx:xx:xx:xx:xx  # MAC address of the residential gateway
+    ```
+    Optional `ONT_IF` / `RG_IF` values pin an interface name. An explicit name wins over the MAC lookup. Leave them unset unless you need to override discovery.
+
+    You can also learn the three MAC values with `--detect`. The BGW210 sends EAPOL-Start frames while it is unauthenticated, so run detect before netgraph is built, or after `--reset --yes`. Before judging carrier, detect brings each physical unassigned port up and waits up to 10 seconds for `status: active` (`--carrier-timeout`). It ignores virtual interfaces, ports that still have no carrier, ports that already have an IPv4 address or a global/ULA IPv6 address, NICs assigned in `/conf/config.xml`, bridge and lagg members, and VLAN/QinQ/PPP parents. Link-local IPv6 (`fe80::/10`) does not exclude a port. Detect refuses to run if `config.xml` is missing or the assigned-interface parse is empty. It listens for up to 90 seconds by default (`--detect-timeout`). The RG is identified by EAPOL; the ONT is positively identified when another port receives EAPOL from a source other than the RG MAC. If that ONT evidence is missing, interactive `--detect` may use the single leftover candidate only after a warning and confirmation. On success it shows the chosen interfaces and asks `y/N` before writing `/conf/pfatt.conf` (mode 600) and backing up any existing file to `/conf/pfatt.conf.bak`. `--detect --yes` skips the write prompt, but not the leftover-candidate confirmation.
+    ```
+    /root/bin/pfatt.sh --detect
+    /root/bin/pfatt.sh --detect --yes
+    ```
+
+    A normal boot run auto-detects, without prompting, only when `/conf/pfatt.conf` is missing, a saved MAC is no longer present on any NIC, or the saved ONT or RG port still has no carrier after those unassigned ports are brought up and after an extra link wait (default 60 seconds, `--link-wait`). The no-carrier case is what catches a cable move: the old MACs are still in the box, but those ports no longer have link. Unattended boot detect writes a new config only when the RG is identified by EAPOL and the ONT is positively identified. Otherwise it keeps the existing config, logs the error, and exits without building netgraph.
+
+    **Moving ports / cables:** move the cables and reboot, which re-detects from the no-carrier trigger, or run `/root/bin/pfatt.sh --reset --yes` and then `/root/bin/pfatt.sh --detect`. After a successful detect, reboot or run the script again so netgraph is built from the new MACs.
+
+    Any unassigned port cabled to an 802.1X-enabled LAN could be mistaken for the ONT, so leave spare ports unplugged during detection.
+
+    Useful checks, from console or SSH:
+    ```
+    /root/bin/pfatt.sh --dry-run
+    /root/bin/pfatt.sh --status
+    /root/bin/pfatt.sh --reset --yes
+    /root/bin/pfatt.sh --detect
+    ```
+    `--reset --yes` tears down the pfatt netgraph nodes and drops WAN. Do not run it for routine diagnostics.
+
+    **NOTE:** The 5268AC scripts only apply to the Pace 5268AC. They are not used with a BGW210. If you have the 5268AC, you'll also need to install `pfatt-5268AC-startup.sh` and `pfatt-5268AC.sh`. The scripts monitor your connection and disable or enable the EAP bridging as needed. It's a hacky workaround, but it enables you to keep your 5268AC connected, avoid EAP-Logoffs and survive reboots. Consider changing the `PING_HOST` in `pfatt-5268AC.sh` to a reliable host. Then perform these additional steps to install:
     ```
     scp bin/pfatt-5268AC-startup.sh root@pfsense:/usr/local/etc/rc.d/pfatt-5268AC-startup.sh
     scp bin/pfatt-5268AC.sh root@pfsense:/root/bin/
@@ -110,8 +135,8 @@ If you only have two NICs, you can buy this cheap USB 100Mbps NIC [from Amazon](
     This can also be acomplished by manually editing your pfSense /conf/config.xml file. Add <earlyshellcmd>/root/bin/pfatt.sh</earlyshellcmd> above </system>. This method is not recommended and is frowned upon by pfSense team.
 
 4. Connect cables:
-    - `$RG_IF` to Residential Gateway on the ONT port (not the LAN ports!)
-    - `$ONT_IF` to ONT (outside)
+    - The NIC that matches `RG_HWADDR` to the Residential Gateway on the ONT port (not the LAN ports!)
+    - The NIC that matches `ONT_HWADDR` to the ONT (outside)
     - `LAN NIC` to local switch (as normal)
 
 5. Prepare for console access.
@@ -229,7 +254,7 @@ If you don't see traffic being bridged between `ngeth0` and `$ONT_IF`, then netg
 
 ## Promiscuous Mode
 
-`pfatt.sh` will put `$RG_IF` in promiscuous mode via `/sbin/ifconfig $RG_IF promisc`. Otherwise, the EAP packets would not bridge. I think this is necessary for everyone but I'm not sure. Turn it off if it's causing issues.
+`pfatt.sh` puts the RG NIC in promiscuous mode so EAP packets can bridge. On the ONT NIC it also clears each VLAN hardware offload the NIC actually reports (`vlanhwtag`, `vlanhwfilter`, `vlanhwtso`). Intel `em`/`igb` NICs otherwise strip VLAN 0 tags in hardware.
 
 ## netgraph
 
@@ -279,7 +304,7 @@ $ ngctl show ue0:
 
 ### Reset netgraph
 
-`pfatt.sh` expects a clean netgraph before it can be ran. To reset a broken netgraph state, try this:
+`pfatt.sh` expects a clean netgraph before it can be ran. `/root/bin/pfatt.sh --reset --yes` tears down the pfatt nodes in the historical order and drops WAN. To reset a broken netgraph state by hand, try this:
 
 **Warning:** These commands change networking and can interrupt connectivity. Do not run them for routine diagnostics; use console access and plan recovery first.
 
@@ -340,7 +365,7 @@ See [U-VERSE_TV.md](U-VERSE_TV.md)
 
 # Tests
 
-Run the offline tests with `sh tests/test-gen-duid.sh` and `sh tests/test-pfatt-preflight.sh`. They use synthetic inputs and mock network commands; they do not exercise real netgraph, the monitor, or platform compatibility.
+Run the offline tests with `sh tests/test-gen-duid.sh`, `sh tests/test-pfatt-preflight.sh`, `sh tests/test-pfatt.sh`, and `sh tests/test-pfatt-detect.sh`. They use synthetic inputs and mock network commands; they do not exercise real netgraph, the monitor, or platform compatibility.
 
 # References
 
