@@ -96,13 +96,13 @@ This `bin/pfatt.sh` path is written for pfSense 2.6.0 (FreeBSD 12.3) with an AT&
     ```
     Optional `ONT_IF` / `RG_IF` values pin an interface name. An explicit name wins over the MAC lookup. Leave them unset unless you need to override discovery.
 
-    You can also learn the three MAC values with `--detect`. The BGW210 sends EAPOL-Start frames while it is unauthenticated, so run detect before netgraph is built, or after `--reset --yes`. Detect ignores virtual interfaces, ports with no carrier, ports that already have an address, and any NIC assigned in `/conf/config.xml`. It listens for up to 90 seconds by default (`--detect-timeout`). On success it shows the chosen interfaces and asks `y/N` before writing `/conf/pfatt.conf` (mode 600) and backing up any existing file to `/conf/pfatt.conf.bak`. `--detect --yes` skips the prompt.
+    You can also learn the three MAC values with `--detect`. The BGW210 sends EAPOL-Start frames while it is unauthenticated, so run detect before netgraph is built, or after `--reset --yes`. Before judging carrier, detect brings each physical unassigned port up and waits up to 10 seconds for `status: active` (`--carrier-timeout`). It ignores virtual interfaces, ports that still have no carrier, ports that already have an IPv4 address or a global/ULA IPv6 address, and any NIC assigned in `/conf/config.xml`. Link-local IPv6 (`fe80::/10`) does not exclude a port. It listens for up to 90 seconds by default (`--detect-timeout`). On success it shows the chosen interfaces and asks `y/N` before writing `/conf/pfatt.conf` (mode 600) and backing up any existing file to `/conf/pfatt.conf.bak`. `--detect --yes` skips the prompt.
     ```
     /root/bin/pfatt.sh --detect
     /root/bin/pfatt.sh --detect --yes
     ```
 
-    A normal boot run auto-detects, without prompting, only when `/conf/pfatt.conf` is missing, a saved MAC is no longer present on any NIC, or the saved ONT or RG port has no carrier. The no-carrier case is what catches a cable move: the old MACs are still in the box, but those ports no longer have link. If auto-detect fails, the script logs the error and exits without building netgraph. Otherwise the saved config is used unchanged.
+    A normal boot run auto-detects, without prompting, only when `/conf/pfatt.conf` is missing, a saved MAC is no longer present on any NIC, or the saved ONT or RG port still has no carrier after those unassigned ports are brought up. The no-carrier case is what catches a cable move: the old MACs are still in the box, but those ports no longer have link. If auto-detect fails, the script logs the error and exits without building netgraph. Otherwise the saved config is used unchanged.
 
     **Moving ports / cables:** move the cables and reboot, which re-detects from the no-carrier trigger, or run `/root/bin/pfatt.sh --reset --yes` and then `/root/bin/pfatt.sh --detect`. After a successful detect, reboot or run the script again so netgraph is built from the new MACs.
 

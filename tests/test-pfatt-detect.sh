@@ -4,6 +4,7 @@ set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 dir=$(mktemp -d /tmp/pfatt-detect.XXXXXXXX)
 trap 'rm -rf "$dir"' 0
+mkdir -p "$dir/state"
 
 ont_mac=02:00:00:00:00:0a
 rg_mac=02:00:00:00:00:0b
@@ -35,10 +36,21 @@ emit() {
     mac=\$2
     status=\$3
     addr=\$4
+    addr6=\$5
+    if [ "\$scenario" = admin-down ]; then
+        if [ -f "$dir/state/up.\$name" ]; then
+            status=active
+        else
+            status='no carrier'
+        fi
+    fi
     printf '%s: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> metric 0 mtu 1500\n' "\$name"
     printf '\tether %s\n' "\$mac"
     if [ -n "\$addr" ]; then
         printf '\tinet %s\n' "\$addr"
+    fi
+    if [ -n "\$addr6" ]; then
+        printf '\tinet6 %s\n' "\$addr6"
     fi
     printf '\tstatus: %s\n' "\$status"
 }
@@ -70,11 +82,29 @@ if [ "\$1" = -a ]; then
             emit spare0 $spare_mac active ''
             emit rg0 $rg_mac active ''
             ;;
+        link-local)
+            emit ont0 $ont_mac active '' 'fe80::1%ont0 prefixlen 64 scopeid 0x1'
+            emit rg0 $rg_mac active '' 'fe80::2%rg0 prefixlen 64 scopeid 0x2'
+            ;;
+        global-v6)
+            emit spare0 $spare_mac active '' '2001:db8::1 prefixlen 64'
+            emit ont0 $ont_mac active ''
+            emit rg0 $rg_mac active ''
+            ;;
+        admin-down)
+            emit ont0 $ont_mac 'no carrier' ''
+            emit rg0 $rg_mac 'no carrier' ''
+            ;;
         *)
             emit ont0 $ont_mac active ''
             emit rg0 $rg_mac active ''
             ;;
     esac
+    exit 0
+fi
+
+if [ "\$2" = up ]; then
+    : > "$dir/state/up.\$1"
     exit 0
 fi
 
@@ -84,6 +114,7 @@ if [ "\$1" = -m ]; then
 fi
 mac=
 status=active
+addr6=
 case \$scenario:\$iface in
     *:ont0) mac=$ont_mac ;;
     *:rg0) mac=$rg_mac ;;
@@ -95,8 +126,17 @@ esac
 if [ "\$scenario" = no-carrier ] && [ "\$iface" = ont0 ]; then
     status='no carrier'
 fi
+if [ "\$scenario" = link-local ] && [ "\$iface" = ont0 ]; then
+    addr6='fe80::1%ont0 prefixlen 64 scopeid 0x1'
+fi
+if [ "\$scenario" = link-local ] && [ "\$iface" = rg0 ]; then
+    addr6='fe80::2%rg0 prefixlen 64 scopeid 0x2'
+fi
+if [ "\$scenario" = global-v6 ] && [ "\$iface" = spare0 ]; then
+    addr6='2001:db8::1 prefixlen 64'
+fi
 if [ \$# -eq 1 ] || [ "\$1" = -m ]; then
-    emit "\$iface" "\$mac" "\$status" ''
+    emit "\$iface" "\$mac" "\$status" '' "\$addr6"
 fi
 EOF
 
@@ -112,13 +152,18 @@ while [ \$# -gt 0 ]; do
 done
 scenario=\${TCPDUMP_SCENARIO:-success}
 case \$scenario:\$iface in
-    success:rg0|assigned:rg0|addressed:rg0|multi-ont:rg0|no-carrier:rg0|missing-mac:rg0)
+    success:rg0|assigned:rg0|addressed:rg0|multi-ont:rg0|no-carrier:rg0|missing-mac:rg0|link-local:rg0|global-v6:rg0|admin-down:rg0)
         printf '00:00:00.000000 %s > 01:80:c2:00:00:03, ethertype EAPOL (0x888e), length 60:\n' $gw_mac
         exit 0
         ;;
     multi-eapol:rg0|multi-eapol:ont0)
         printf '00:00:00.000000 %s > 01:80:c2:00:00:03, ethertype EAPOL (0x888e), length 60:\n' $gw_mac
         exit 0
+        ;;
+    hang:*)
+        printf '%s\n' "\$\$" > "$dir/state/tcpdump.\$iface.pid"
+        trap 'exit 0' TERM INT
+        while :; do sleep 1; done
         ;;
     *)
         exit 0
@@ -170,6 +215,7 @@ sed -e "s|/usr/sbin/ngctl|$dir/ngctl|g" \
     -e "s|^CONF=/conf/pfatt.conf|CONF=$dir/pfatt.conf|" \
     -e "s|^CONFIG_XML=/conf/config.xml|CONFIG_XML=$dir/config.xml|" \
     -e "s|^LOG=/var/log/pfatt.log|LOG=$dir/pfatt.log|" \
+    -e "s|^CARRIER_TIMEOUT=10|CARRIER_TIMEOUT=1|" \
     "$root/bin/pfatt.sh" > "$dir/pfatt.sh"
 
 run_script() {
@@ -327,4 +373,82 @@ grep -q "ONT_HWADDR=$spare_mac" "$dir/pfatt.conf" ||
 test -f "$dir/pfatt.conf.bak" || fail 'no-carrier boot detect did not write a backup'
 pass 'no-carrier on a saved port triggers boot auto-detect'
 IFCONFIG_SCENARIO=success
+TCPDUMP_SCENARIO=success
+
+# Link-local IPv6 must not exclude a candidate port.
+rm -f "$dir/pfatt.conf" "$dir/pfatt.conf.bak"
+IFCONFIG_SCENARIO=link-local
+TCPDUMP_SCENARIO=link-local
+if ! run_script --detect --yes --detect-timeout 2; then
+    fail 'link-local candidate'
+fi
+grep -q 'exclude ont0: has a global or ULA IPv6 address' "$dir/output" &&
+    fail 'link-local ont0 was excluded'
+grep -q 'exclude rg0: has a global or ULA IPv6 address' "$dir/output" &&
+    fail 'link-local rg0 was excluded'
+grep -q "ONT_HWADDR=$ont_mac" "$dir/pfatt.conf" || fail 'link-local detect wrote the wrong ONT MAC'
+pass 'link-local IPv6 ports stay detect candidates'
+IFCONFIG_SCENARIO=success
+TCPDUMP_SCENARIO=success
+
+# Global IPv6 excludes a port.
+rm -f "$dir/pfatt.conf" "$dir/pfatt.conf.bak"
+IFCONFIG_SCENARIO=global-v6
+TCPDUMP_SCENARIO=global-v6
+if ! run_script --detect --yes --detect-timeout 2; then
+    fail 'global v6 exclusion'
+fi
+grep -q 'exclude spare0: has a global or ULA IPv6 address' "$dir/output" ||
+    fail 'global IPv6 port was not excluded'
+grep -q "ONT_HWADDR=$ont_mac" "$dir/pfatt.conf" || fail 'global v6 scenario wrote the wrong ONT MAC'
+pass 'global IPv6 ports are excluded from detect'
+IFCONFIG_SCENARIO=success
+TCPDUMP_SCENARIO=success
+
+# Admin-down ports report no carrier until ifconfig up.
+rm -f "$dir/state"/up.* "$dir/pfatt.conf" "$dir/pfatt.conf.bak"
+IFCONFIG_SCENARIO=admin-down
+TCPDUMP_SCENARIO=admin-down
+if ! run_script --detect --yes --detect-timeout 2; then
+    fail 'admin-down detect'
+fi
+grep -q 'bringing up unassigned port ont0' "$dir/output" ||
+    fail 'admin-down detect did not bring ont0 up'
+grep -q 'bringing up unassigned port rg0' "$dir/output" ||
+    fail 'admin-down detect did not bring rg0 up'
+grep -q '^ifconfig ont0 up$' "$dir/trace" || fail 'admin-down detect did not issue ifconfig ont0 up'
+grep -q '^ifconfig rg0 up$' "$dir/trace" || fail 'admin-down detect did not issue ifconfig rg0 up'
+grep -q "ONT_HWADDR=$ont_mac" "$dir/pfatt.conf" || fail 'admin-down detect wrote the wrong ONT MAC'
+pass 'detect brings admin-down ports up before judging carrier'
+
+write_config
+rm -f "$dir/state"/up.*
+IFCONFIG_SCENARIO=admin-down
+TCPDUMP_SCENARIO=admin-down
+if ! run_script; then
+    fail 'admin-down boot'
+fi
+grep -q 'auto-detect:' "$dir/pfatt.log" && fail 'admin-down boot re-detected despite carrier after up'
+grep -q 'bringing up unassigned port ont0' "$dir/pfatt.log" ||
+    fail 'admin-down boot did not log bringing ont0 up'
+grep -q '^php ' "$dir/trace" || fail 'admin-down boot did not continue with saved config'
+pass 'boot brings admin-down saved ports up before the no-carrier check'
+IFCONFIG_SCENARIO=success
+TCPDUMP_SCENARIO=success
+
+# Timed-out tcpdump processes must not be left running.
+rm -f "$dir/state"/tcpdump.*.pid "$dir/pfatt.conf" "$dir/pfatt.conf.bak"
+TCPDUMP_SCENARIO=hang
+if run_script --detect --yes --detect-timeout 2; then
+    fail 'hanging tcpdump unexpectedly succeeded'
+fi
+for pidfile in "$dir/state"/tcpdump.*.pid; do
+    test -f "$pidfile" || fail 'hanging tcpdump did not record a pid'
+    pid=$(cat "$pidfile")
+    if kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null || true
+        fail "tcpdump pid $pid was still running after the detect window"
+    fi
+done
+pass 'tcpdump processes are gone after the detect timeout'
 TCPDUMP_SCENARIO=success

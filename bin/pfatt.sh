@@ -11,6 +11,7 @@ LOG=/var/log/pfatt.log
 MODE=setup
 CONFIRM=0
 DETECT_TIMEOUT=90
+CARRIER_TIMEOUT=10
 DETECT_REASON=
 
 ONT_HWADDR=
@@ -38,6 +39,8 @@ Usage: pfatt.sh [--dry-run] [--status] [--reset --yes]
   --detect      Learn ONT_HWADDR, RG_HWADDR, and RG_ETHER_ADDR from live NICs.
   --detect-timeout SECONDS
                 How long --detect listens for EAPOL (default 90).
+  --carrier-timeout SECONDS
+                How long to wait for carrier after bringing a port up (default 10).
   --yes         Confirm --reset or skip the --detect prompt.
 EOF
 }
@@ -210,6 +213,92 @@ iface_has_carrier() {
         $1 == "status:" && $2 == "active" { found = 1 }
         END { exit found ? 0 : 1 }
     '
+}
+
+is_physical_ifname() {
+    name=$1
+    case $name in
+        *.*) return 1 ;;
+        lo|lo[0-9]*) return 1 ;;
+        enc|enc[0-9]*) return 1 ;;
+        pflog|pflog[0-9]*) return 1 ;;
+        pfsync|pfsync[0-9]*) return 1 ;;
+        ngeth*|ovpn*|tun*) return 1 ;;
+        vlan|vlan[0-9]*) return 1 ;;
+        bridge|bridge[0-9]*) return 1 ;;
+        lagg|lagg[0-9]*) return 1 ;;
+        gif|gif[0-9]*) return 1 ;;
+        gre|gre[0-9]*) return 1 ;;
+        wg|wg[0-9]*) return 1 ;;
+    esac
+    is_ifname "$name"
+}
+
+iface_is_assigned() {
+    want=$1
+    assigned_list=$2
+    for assigned in $assigned_list; do
+        if [ "$assigned" = "$want" ]; then
+            return 0
+        fi
+        parent=${assigned%%.*}
+        if [ "$parent" = "$want" ] && [ "$parent" != "$assigned" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+wait_for_carrier() {
+    iface=$1
+    elapsed=0
+    while [ "$elapsed" -lt "$CARRIER_TIMEOUT" ]; do
+        if iface_has_carrier "$iface"; then
+            return 0
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+    iface_has_carrier "$iface"
+}
+
+bring_up_unassigned_port() {
+    iface=$1
+    assigned_list=$2
+    if ! is_physical_ifname "$iface"; then
+        return 0
+    fi
+    if iface_is_assigned "$iface" "$assigned_list"; then
+        return 0
+    fi
+    printf '%s bringing up unassigned port %s before carrier check\n' "$(getTimestamp)" "$iface"
+    printf '%s bringing up unassigned port %s before carrier check\n' "$(getTimestamp)" "$iface" >> "$LOG"
+    /sbin/ifconfig "$iface" up
+    wait_for_carrier "$iface" || true
+}
+
+bring_up_detect_ports() {
+    if ! assigned=$(assigned_interfaces); then
+        exit 1
+    fi
+    report=$(/sbin/ifconfig -a) || die "cannot inspect interfaces"
+    printf '%s\n' "$report" | awk '
+        /^[^[:space:]]/ {
+            iface = $1
+            sub(/:$/, "", iface)
+            print iface
+        }
+    ' | while IFS= read -r iface || [ -n "$iface" ]; do
+        bring_up_unassigned_port "$iface" "$assigned"
+    done
+}
+
+bring_up_saved_ports() {
+    if ! assigned=$(assigned_interfaces); then
+        exit 1
+    fi
+    bring_up_unassigned_port "$1" "$assigned"
+    bring_up_unassigned_port "$2" "$assigned"
 }
 
 mac_present() {
@@ -576,7 +665,7 @@ collect_candidates() {
                 return
             }
             if (inet6) {
-                excluded(iface, "has an IPv6 address")
+                excluded(iface, "has a global or ULA IPv6 address")
                 return
             }
             n = split(assigned, names, /[[:space:]]+/)
@@ -602,7 +691,12 @@ collect_candidates() {
         $1 == "ether" { ether = tolower($2) }
         $1 == "status:" { status = $2 }
         $1 == "inet" { inet = 1 }
-        $1 == "inet6" { inet6 = 1 }
+        $1 == "inet6" {
+            addr = tolower($2)
+            sub(/%.*$/, "", addr)
+            # Ignore IPv6 link-local fe80::/10, with or without a %scope suffix.
+            if (addr !~ /^fe[89ab][0-9a-f]:/) inet6 = 1
+        }
         END { flush() }
     '
 }
@@ -641,10 +735,8 @@ listen_for_eapol() {
     work=$2
     : > "$work/pids"
     for iface in $candidates; do
-        (
-            /usr/sbin/tcpdump -i "$iface" -e -n -c 1 'ether proto 0x888e' \
-                > "$work/$iface.out" 2> "$work/$iface.err" || true
-        ) &
+        /usr/sbin/tcpdump -i "$iface" -e -n -c 1 'ether proto 0x888e' \
+            > "$work/$iface.out" 2> "$work/$iface.err" &
         printf '%s %s\n' "$iface" "$!" >> "$work/pids"
     done
 
@@ -670,12 +762,18 @@ listen_for_eapol() {
             kill "$pid" 2>/dev/null || true
         fi
         wait "$pid" 2>/dev/null || true
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -9 "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
     done < "$work/pids"
 }
 
 detect_roles() {
     refuse_detect_if_graph_up
 
+    printf '%s detect: bringing unassigned physical ports up before carrier check\n' "$(getTimestamp)"
+    bring_up_detect_ports
     printf '%s detect: collecting candidate NICs\n' "$(getTimestamp)"
     candidates=$(collect_candidates)
     if [ -z "$candidates" ]; then
@@ -862,6 +960,7 @@ boot_detect_reason() {
     if ! rg_port=$(saved_port_for_mac "$RG_HWADDR" "$RG_IF_OVERRIDE"); then
         return 1
     fi
+    bring_up_saved_ports "$ont_port" "$rg_port"
     if ! iface_has_carrier "$ont_port"; then
         DETECT_REASON="saved ONT port has no carrier"
         return 0
@@ -913,6 +1012,13 @@ parse_args() {
                 DETECT_TIMEOUT=$2
                 shift
                 ;;
+            --carrier-timeout)
+                if [ $# -lt 2 ]; then
+                    die "--carrier-timeout requires a value"
+                fi
+                CARRIER_TIMEOUT=$2
+                shift
+                ;;
             --yes)
                 CONFIRM=1
                 ;;
@@ -936,6 +1042,12 @@ parse_args() {
     esac
     if [ "$DETECT_TIMEOUT" -lt 1 ]; then
         die "--detect-timeout must be a positive integer"
+    fi
+    case $CARRIER_TIMEOUT in
+        ''|*[!0-9]*) die "--carrier-timeout must be a positive integer" ;;
+    esac
+    if [ "$CARRIER_TIMEOUT" -lt 1 ]; then
+        die "--carrier-timeout must be a positive integer"
     fi
 }
 

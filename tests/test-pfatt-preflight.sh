@@ -105,6 +105,7 @@ sed -e "s|/usr/sbin/ngctl|$dir/ngctl|g" \
     -e "s|^CONF=/conf/pfatt.conf|CONF=$dir/pfatt.conf|" \
     -e "s|^CONFIG_XML=/conf/config.xml|CONFIG_XML=$dir/config.xml|" \
     -e "s|^LOG=/var/log/pfatt.log|LOG=$dir/pfatt.log|" \
+    -e "s|^CARRIER_TIMEOUT=10|CARRIER_TIMEOUT=1|" \
     "$root/bin/pfatt.sh" > "$dir/pfatt.sh"
 
 for scenario in conflict partial busy wrongtype failed malformed truncated; do
@@ -115,7 +116,7 @@ for scenario in conflict partial busy wrongtype failed malformed truncated; do
         exit 1
     fi
     if grep -q 'php ' "$dir/trace" || grep -q 'ngctl mkpeer' "$dir/trace" ||
-        grep -q 'ifconfig ont0 promisc' "$dir/trace" || grep -q 'ifconfig ont0 up' "$dir/trace"; then
+        grep -q 'ifconfig ont0 promisc' "$dir/trace"; then
         printf 'FAIL: %s made changes after preflight\n' "$scenario" >&2
         cat "$dir/trace" >&2
         exit 1

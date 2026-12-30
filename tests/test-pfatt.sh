@@ -161,6 +161,7 @@ sed -e "s|/usr/sbin/ngctl|$dir/ngctl|g" \
     -e "s|^CONF=/conf/pfatt.conf|CONF=$dir/pfatt.conf|" \
     -e "s|^CONFIG_XML=/conf/config.xml|CONFIG_XML=$dir/config.xml|" \
     -e "s|^LOG=/var/log/pfatt.log|LOG=$dir/pfatt.log|" \
+    -e "s|^CARRIER_TIMEOUT=10|CARRIER_TIMEOUT=1|" \
     "$root/bin/pfatt.sh" > "$dir/pfatt.sh"
 
 write_config() {
@@ -205,6 +206,7 @@ fi
 grep -q 'auto-detect: saved ONT MAC is not present on any NIC' "$dir/pfatt.log" ||
     fail 'missing MAC did not trigger auto-detect'
 grep -q 'php ' "$dir/trace" && fail 'missing MAC made changes'
+grep -q 'ngctl mkpeer' "$dir/trace" && fail 'missing MAC built netgraph'
 pass 'missing MAC triggers auto-detect and fails without netgraph'
 IFCONFIG_SCENARIO=default
 
