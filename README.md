@@ -78,21 +78,35 @@ If you only have two NICs, you can buy this cheap USB 100Mbps NIC [from Amazon](
 
 ## Install
 
-1. Edit the following configuration variables in `bin/pfatt.sh` as noted below. `$RG_ETHER_ADDR` should match the MAC address of your Residential Gateway. AT&T will only grant a DHCP lease to the MAC they assigned your device. In my environment, it's:
-    ```shell
-    ONT_IF='xx0' # NIC -> ONT / Outside
-    RG_IF='xx1'  # NIC -> Residential Gateway's ONT port
-    RG_ETHER_ADDR='xx:xx:xx:xx:xx:xx' # MAC address of Residential Gateway
-    ```
+This `bin/pfatt.sh` path is written for pfSense 2.6.0 (FreeBSD 12.3) with an AT&T BGW210 and a separate fiber ONT. The BGW210 is the tested gateway for this script.
 
-2. Copy `bin/pfatt.sh` to `/root/bin` (or any directory):
+1. Copy `bin/pfatt.sh` and `bin/pfatt.conf.example` to the firewall, then create the live config. `/conf/pfatt.conf` sits outside the script and survives pfSense upgrades:
     ```
     ssh root@pfsense mkdir /root/bin
-    scp bin/pfatt.sh root@pfsense:/root/bin/
+    scp bin/pfatt.sh bin/pfatt.conf.example root@pfsense:/root/bin/
     ssh root@pfsense chmod +x /root/bin/pfatt.sh
+    ssh root@pfsense cp /root/bin/pfatt.conf.example /conf/pfatt.conf
     ```
 
-    **NOTE:** If you have the 5268AC, you'll also need to install `pfatt-5268AC-startup.sh` and `pfatt-5268AC.sh`. The scripts monitor your connection and disable or enable the EAP bridging as needed. It's a hacky workaround, but it enables you to keep your 5268AC connected, avoid EAP-Logoffs and survive reboots. Consider changing the `PING_HOST` in `pfatt-5268AC.sh` to a reliable host. Then perform these additional steps to install:
+2. Set the MAC addresses in `/conf/pfatt.conf`. `$RG_ETHER_ADDR` must match the residential gateway; AT&T grants the DHCP lease to that MAC. Find each pfSense NIC MAC with `ifconfig <if> | grep ether`:
+    ```shell
+    ONT_HWADDR=xx:xx:xx:xx:xx:xx     # NIC connected to the ONT
+    RG_HWADDR=xx:xx:xx:xx:xx:xx      # NIC connected to the gateway ONT port
+    RG_ETHER_ADDR=xx:xx:xx:xx:xx:xx  # MAC address of the residential gateway
+    ```
+    Optional `ONT_IF` / `RG_IF` values pin an interface name. An explicit name wins over the MAC lookup. Leave them unset unless you need to override discovery.
+
+    **Moving ports:** if you move the ONT or gateway to a different NIC, update only the MAC addresses in `/conf/pfatt.conf`. The script resolves the current interface names at boot.
+
+    Useful checks, from console or SSH:
+    ```
+    /root/bin/pfatt.sh --dry-run
+    /root/bin/pfatt.sh --status
+    /root/bin/pfatt.sh --reset --yes
+    ```
+    `--reset --yes` tears down the pfatt netgraph nodes and drops WAN. Do not run it for routine diagnostics.
+
+    **NOTE:** The 5268AC scripts only apply to the Pace 5268AC. They are not used with a BGW210. If you have the 5268AC, you'll also need to install `pfatt-5268AC-startup.sh` and `pfatt-5268AC.sh`. The scripts monitor your connection and disable or enable the EAP bridging as needed. It's a hacky workaround, but it enables you to keep your 5268AC connected, avoid EAP-Logoffs and survive reboots. Consider changing the `PING_HOST` in `pfatt-5268AC.sh` to a reliable host. Then perform these additional steps to install:
     ```
     scp bin/pfatt-5268AC-startup.sh root@pfsense:/usr/local/etc/rc.d/pfatt-5268AC-startup.sh
     scp bin/pfatt-5268AC.sh root@pfsense:/root/bin/
@@ -110,8 +124,8 @@ If you only have two NICs, you can buy this cheap USB 100Mbps NIC [from Amazon](
     This can also be acomplished by manually editing your pfSense /conf/config.xml file. Add <earlyshellcmd>/root/bin/pfatt.sh</earlyshellcmd> above </system>. This method is not recommended and is frowned upon by pfSense team.
 
 4. Connect cables:
-    - `$RG_IF` to Residential Gateway on the ONT port (not the LAN ports!)
-    - `$ONT_IF` to ONT (outside)
+    - The NIC that matches `RG_HWADDR` to the Residential Gateway on the ONT port (not the LAN ports!)
+    - The NIC that matches `ONT_HWADDR` to the ONT (outside)
     - `LAN NIC` to local switch (as normal)
 
 5. Prepare for console access.
@@ -229,7 +243,7 @@ If you don't see traffic being bridged between `ngeth0` and `$ONT_IF`, then netg
 
 ## Promiscuous Mode
 
-`pfatt.sh` will put `$RG_IF` in promiscuous mode via `/sbin/ifconfig $RG_IF promisc`. Otherwise, the EAP packets would not bridge. I think this is necessary for everyone but I'm not sure. Turn it off if it's causing issues.
+`pfatt.sh` puts the RG NIC in promiscuous mode so EAP packets can bridge. On the ONT NIC it also clears each VLAN hardware offload the NIC actually reports (`vlanhwtag`, `vlanhwfilter`, `vlanhwtso`). Intel `em`/`igb` NICs otherwise strip VLAN 0 tags in hardware.
 
 ## netgraph
 
@@ -279,7 +293,7 @@ $ ngctl show ue0:
 
 ### Reset netgraph
 
-`pfatt.sh` expects a clean netgraph before it can be ran. To reset a broken netgraph state, try this:
+`pfatt.sh` expects a clean netgraph before it can be ran. `/root/bin/pfatt.sh --reset --yes` tears down the pfatt nodes in the historical order and drops WAN. To reset a broken netgraph state by hand, try this:
 
 **Warning:** These commands change networking and can interrupt connectivity. Do not run them for routine diagnostics; use console access and plan recovery first.
 
@@ -340,7 +354,7 @@ See [U-VERSE_TV.md](U-VERSE_TV.md)
 
 # Tests
 
-Run the offline tests with `sh tests/test-gen-duid.sh` and `sh tests/test-pfatt-preflight.sh`. They use synthetic inputs and mock network commands; they do not exercise real netgraph, the monitor, or platform compatibility.
+Run the offline tests with `sh tests/test-gen-duid.sh`, `sh tests/test-pfatt-preflight.sh`, and `sh tests/test-pfatt.sh`. They use synthetic inputs and mock network commands; they do not exercise real netgraph, the monitor, or platform compatibility.
 
 # References
 

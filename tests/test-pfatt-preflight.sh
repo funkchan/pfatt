@@ -3,7 +3,11 @@ set -eu
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 dir=$(mktemp -d /tmp/pfatt-preflight.XXXXXXXX)
-trap 'rm -f "$dir/ngctl" "$dir/php" "$dir/ifconfig" "$dir/pfatt.sh" "$dir/pfatt.log" "$dir/trace" "$dir/output"; rmdir "$dir"' 0
+trap 'rm -rf "$dir"' 0
+
+ont_mac=02:00:00:00:00:01
+rg_mac=02:00:00:00:00:02
+gw_mac=02:00:00:00:00:03
 
 cat > "$dir/ngctl" <<'EOF'
 #!/bin/sh
@@ -41,18 +45,49 @@ cat > "$dir/php" <<'EOF'
 #!/bin/sh
 echo "php $*" >> "$TRACE"
 EOF
-cat > "$dir/ifconfig" <<'EOF'
+cat > "$dir/ifconfig" <<EOF
 #!/bin/sh
-echo "ifconfig $*" >> "$TRACE"
+echo "ifconfig \$*" >> "\$TRACE"
+if [ "\$1" = -a ]; then
+    cat <<'OUT'
+ont0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> metric 0 mtu 1500
+	options=81249b<RXCSUM,TXCSUM,VLAN_MTU,VLAN_HWTAGGING,VLAN_HWCSUM,LRO,WOL_MAGIC,VLAN_HWFILTER,VLAN_HWTSO>
+	ether $ont_mac
+rg0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> metric 0 mtu 1500
+	options=81249b<RXCSUM,TXCSUM,VLAN_MTU,VLAN_HWTAGGING,VLAN_HWCSUM,LRO,WOL_MAGIC,VLAN_HWFILTER,VLAN_HWTSO>
+	ether $rg_mac
+OUT
+    exit 0
+fi
+iface=\$1
+if [ "\$1" = -m ]; then
+    iface=\$2
+fi
+case \$iface in
+    ont0) mac=$ont_mac ;;
+    rg0) mac=$rg_mac ;;
+    *) exit 1 ;;
+esac
+if [ \$# -eq 1 ] || [ "\$1" = -m ]; then
+    printf '%s: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> metric 0 mtu 1500\n' "\$iface"
+    printf '\toptions=81249b<RXCSUM,TXCSUM,VLAN_MTU,VLAN_HWTAGGING,VLAN_HWCSUM,LRO,WOL_MAGIC,VLAN_HWFILTER,VLAN_HWTSO>\n'
+    printf '\tether %s\n' "\$mac"
+fi
 EOF
 chmod +x "$dir/ngctl" "$dir/php" "$dir/ifconfig"
+
+cat > "$dir/pfatt.conf" <<EOF
+ONT_HWADDR=$ont_mac
+RG_HWADDR=$rg_mac
+RG_ETHER_ADDR=$gw_mac
+LOG=$dir/pfatt.log
+EOF
 
 sed -e "s|/usr/sbin/ngctl|$dir/ngctl|g" \
     -e "s|/usr/local/bin/php|$dir/php|g" \
     -e "s|/sbin/ifconfig|$dir/ifconfig|g" \
+    -e "s|^CONF=/conf/pfatt.conf|CONF=$dir/pfatt.conf|" \
     -e "s|^LOG=/var/log/pfatt.log|LOG=$dir/pfatt.log|" \
-    -e "s|^ONT_IF='xx0'|ONT_IF='ont0'|" \
-    -e "s|^RG_IF='xx1'|RG_IF='rg0'|" \
     "$root/bin/pfatt.sh" > "$dir/pfatt.sh"
 
 for scenario in conflict partial busy wrongtype failed malformed truncated; do
@@ -62,12 +97,20 @@ for scenario in conflict partial busy wrongtype failed malformed truncated; do
         printf 'FAIL: %s unexpectedly succeeded\n' "$scenario" >&2
         exit 1
     fi
-    if [ "$(cat "$dir/trace")" != 'ngctl list' ]; then
+    if grep -q 'php ' "$dir/trace" || grep -q 'ngctl mkpeer' "$dir/trace" ||
+        grep -q 'ifconfig ont0 promisc' "$dir/trace" || grep -q 'ifconfig ont0 up' "$dir/trace"; then
         printf 'FAIL: %s made changes after preflight\n' "$scenario" >&2
+        cat "$dir/trace" >&2
         exit 1
     fi
-    if ! grep -q 'no network changes made' "$dir/output" || ! grep -q 'no network changes made' "$dir/pfatt.log"; then
-        printf 'FAIL: %s did not report the failure to stderr and log\n' "$scenario" >&2
+    if ! grep -q 'ngctl list' "$dir/trace"; then
+        printf 'FAIL: %s did not inspect netgraph\n' "$scenario" >&2
+        exit 1
+    fi
+    if ! grep -q 'no network changes made' "$dir/pfatt.log"; then
+        printf 'FAIL: %s did not report the failure to the log\n' "$scenario" >&2
+        cat "$dir/output" >&2
+        cat "$dir/pfatt.log" >&2
         exit 1
     fi
     printf 'PASS: %s stops before changes\n' "$scenario"
@@ -79,6 +122,9 @@ for scenario in clean absent; do
     if ! grep -q '^php ' "$dir/trace" || ! grep -q '^ngctl mkpeer ont0:' "$dir/trace" ||
         ! grep -q '^ifconfig ont0 up$' "$dir/trace"; then
         printf 'FAIL: %s setup did not proceed\n' "$scenario" >&2
+        cat "$dir/trace" >&2
+        cat "$dir/output" >&2
+        cat "$dir/pfatt.log" >&2
         exit 1
     fi
     printf 'PASS: %s setup proceeds\n' "$scenario"

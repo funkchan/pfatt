@@ -1,0 +1,18 @@
+# Copy to /conf/pfatt.conf and replace the placeholders.
+# Find a NIC MAC with: ifconfig <if> | grep ether
+#
+# ONT_HWADDR     MAC of the pfSense NIC connected to the ONT
+# RG_HWADDR      MAC of the pfSense NIC connected to the gateway ONT port
+# RG_ETHER_ADDR  MAC of the residential gateway (DHCP identity)
+#
+# Optional ONT_IF / RG_IF pin an interface name. An explicit name wins over
+# the MAC lookup, and the named interface must still carry the configured MAC.
+
+ONT_HWADDR=xx:xx:xx:xx:xx:xx
+RG_HWADDR=xx:xx:xx:xx:xx:xx
+RG_ETHER_ADDR=xx:xx:xx:xx:xx:xx
+
+# ONT_IF=xx0
+# RG_IF=xx1
+
+LOG=/var/log/pfatt.log
